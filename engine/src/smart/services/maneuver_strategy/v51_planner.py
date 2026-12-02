@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict
 import math
 from datetime import timedelta
 from itertools import product
@@ -25,6 +26,7 @@ from .config import (
     _terminal_raan_constraint,
     _terminal_raan_delta_constraint,
 )
+from .constraints import pulse_raan_eligibility_margin_deg
 from .models import DesignManeuverBurn, DesignManeuverResult
 from .propagator import _alpha_from_local_horizontal_vector, _build_checks, _burn_time_for_delta_v, _cached_t0_and_gmst, _find_initial_burn_event, _in_window, _initial_raan_deg, _initial_state_km, _local_horizontal_basis, _local_horizontal_direction, _longitude_deg, _next_apsis, _next_apsis_numerical_j2_with_harvest, _orbit_period_min, _propagate_state_to_elapsed, _require_j2_enabled, _rv_to_coe, _solve_dv_for_target_a, _uniform_spread, _v51_state_fingerprint, _window_distance, _wrap180
 
@@ -98,8 +100,14 @@ def _plan_v51_hard_constrained(
     variable_indices = [index for index in range(1, front_count + 1) if index not in fixed_rp]
 
     phase_starts_by_q: dict[tuple[int, ...], list[np.ndarray]] = {}
-    if str(config["apsis"].get("pattern_mode", "auto")) == "user" and q_aa_candidates:
+    is_user_pattern = str(config["apsis"].get("pattern_mode", "auto")) == "user"
+    if is_user_pattern and q_aa_candidates:
         q_aa_to_test = q_aa_candidates[: max(1, int(hard_cfg["prefilter_top_k"]))]
+        q_pairs_to_test: list[tuple[tuple[int, ...], int]] = [
+            (q_aa, int(q_ap))
+            for q_aa in q_aa_to_test
+            for q_ap in sorted(q_ap_candidates, reverse=True)
+        ]
     else:
         q_ranked: list[tuple[float, tuple[int, ...]]] = []
         for q_aa in q_aa_candidates:
@@ -118,6 +126,36 @@ def _plan_v51_hard_constrained(
         q_cap = 10 if fixed_rp else 5
         q_prefilter = min(q_cap, max(2, int(hard_cfg["prefilter_top_k"])))
         q_aa_to_test = [q_aa for _score, q_aa in q_ranked[:q_prefilter]]
+        q_pairs_to_test = [
+            (q_aa, int(q_ap))
+            for q_aa in q_aa_to_test
+            for q_ap in sorted(q_ap_candidates, reverse=True)
+        ]
+        if not feasibility_only:
+            two_body_cfg = copy.deepcopy(config)
+            two_body_cfg["_q_sequence_search_two_body"] = True
+            two_body_hits = _v51_scan_feasible_q_sequences(
+                two_body_cfg,
+                first=(first_elapsed, first_r, first_v, first_lon),
+                fixed_rp=fixed_rp,
+                variable_indices=variable_indices,
+                bounds=bounds,
+                starts=starts,
+                q_aa_candidates=q_aa_candidates,
+                q_ap_candidates=q_ap_candidates,
+                front_count=front_count,
+                scan_all_q=True,
+                ignore_terminal_i=True,
+                ignore_raan=True,
+            )
+            seen_pairs = set(q_pairs_to_test)
+            for hit in two_body_hits:
+                seq = [int(v) for v in hit.get("q_sequence", [])]
+                if len(seq) == front_count + 1:
+                    pair = (tuple(seq[:-1]), int(seq[-1]))
+                    if pair not in seen_pairs:
+                        seen_pairs.add(pair)
+                        q_pairs_to_test.append(pair)
 
     def search_sequences(search_config: dict[str, Any]) -> tuple[
         list[dict[str, Any]],
@@ -126,37 +164,35 @@ def _plan_v51_hard_constrained(
         search_records: list[dict[str, Any]] = []
         seq_front_alpha_cache: dict[tuple[float, tuple[float, ...], tuple[float, ...], float, int, int], tuple[float, float]] = {}
         seq_apsis_cache: dict[tuple[float, tuple[float, ...], tuple[float, ...], str, int], tuple[float, np.ndarray, np.ndarray]] = {}
-        sorted_q_ap = sorted(q_ap_candidates, reverse=True)
-        for q_aa in q_aa_to_test:
-            for q_ap in sorted_q_ap:
-                if q_aa in phase_starts_by_q:
-                    phase_starts = phase_starts_by_q[q_aa]
-                else:
-                    phase_starts = _v51_phase_chain_template_points(
-                        search_config,
-                        first=(first_elapsed, first_r, first_v, first_lon),
-                        front_count=front_count,
-                        fixed_rp=fixed_rp,
-                        variable_indices=variable_indices,
-                        bounds=bounds,
-                        q_aa=q_aa,
-                        q_ap=int(q_ap),
-                    )
-                    phase_starts_by_q[q_aa] = phase_starts
-                search_records.extend(
-                    _v51_optimize_sequence(
-                        search_config,
-                        first=(first_elapsed, first_r, first_v, first_lon),
-                        fixed_rp=fixed_rp,
-                        variable_indices=variable_indices,
-                        bounds=bounds,
-                        starts=phase_starts or starts,
-                        q_aa=q_aa,
-                        q_ap=q_ap,
-                        front_alpha_cache=seq_front_alpha_cache,
-                        apsis_cache=seq_apsis_cache,
-                    )
+        for q_aa, q_ap in q_pairs_to_test:
+            if q_aa in phase_starts_by_q:
+                phase_starts = phase_starts_by_q[q_aa]
+            else:
+                phase_starts = _v51_phase_chain_template_points(
+                    search_config,
+                    first=(first_elapsed, first_r, first_v, first_lon),
+                    front_count=front_count,
+                    fixed_rp=fixed_rp,
+                    variable_indices=variable_indices,
+                    bounds=bounds,
+                    q_aa=q_aa,
+                    q_ap=int(q_ap),
                 )
+                phase_starts_by_q[q_aa] = phase_starts
+            search_records.extend(
+                _v51_optimize_sequence(
+                    search_config,
+                    first=(first_elapsed, first_r, first_v, first_lon),
+                    fixed_rp=fixed_rp,
+                    variable_indices=variable_indices,
+                    bounds=bounds,
+                    starts=phase_starts or starts,
+                    q_aa=q_aa,
+                    q_ap=q_ap,
+                    front_alpha_cache=seq_front_alpha_cache,
+                    apsis_cache=seq_apsis_cache,
+                )
+            )
         return search_records, seq_apsis_cache
 
     expanded_front_alpha_search = False
@@ -219,7 +255,11 @@ def _plan_v51_hard_constrained(
     if not feasible:
         warnings.append(f"V5.1 完整 J2 数值传播未找到完全满足硬约束的候选；已返回最小违约量候选: {best_violations}")
     unique_records = _v51_unique_record_summaries(config, records)
-    feasible_q_sequences = []
+    feasible_q_sequences = _v51_build_feasible_q_sequences(
+        config,
+        records,
+        include_infeasible_user=is_user_pattern,
+    )
 
     burns = list(best["burns"])
     checks = _build_checks(config, burns, ignore_uniform=True)
@@ -268,7 +308,7 @@ def _plan_v51_hard_constrained(
             "hard_constraint_feasible": feasible,
             "hard_constraint_violations": best_violations,
             "q_total_candidates": len(q_aa_candidates) * len(q_ap_candidates),
-            "q_tested_fast": len(q_aa_to_test) * len(q_ap_candidates),
+            "q_tested_fast": len(q_pairs_to_test),
             "q_tested_slsqp": 0,
             "expanded_front_alpha_search": expanded_front_alpha_search,
             "feasible_solutions": feasible_count,
@@ -1366,11 +1406,30 @@ def _v51_feasibility_violations(config: dict[str, Any], rec: dict[str, Any]) -> 
     }
 
 
-def _v51_is_feasible(config: dict[str, Any], rec: dict[str, Any], *, ignore_terminal_i: bool = False) -> bool:
+def _v51_is_feasible(
+    config: dict[str, Any],
+    rec: dict[str, Any],
+    *,
+    ignore_terminal_i: bool = False,
+    ignore_raan: bool = False,
+    raan_margin_deg: float = 0.0,
+) -> bool:
     violations = _v51_feasibility_violations(config, rec)
-    if ignore_terminal_i:
+    if ignore_terminal_i or ignore_raan or raan_margin_deg > 0.0:
         violations = dict(violations)
-        violations["terminal_i_excess_deg"] = 0.0
+        if ignore_terminal_i:
+            violations["terminal_i_excess_deg"] = 0.0
+        if ignore_raan:
+            violations["terminal_raan_excess_deg"] = 0.0
+            violations["terminal_raan_delta_excess_deg"] = 0.0
+        elif raan_margin_deg > 0.0:
+            margin = float(raan_margin_deg)
+            violations["terminal_raan_excess_deg"] = max(
+                0.0, float(violations.get("terminal_raan_excess_deg", 0.0)) - margin
+            )
+            violations["terminal_raan_delta_excess_deg"] = max(
+                0.0, float(violations.get("terminal_raan_delta_excess_deg", 0.0)) - margin
+            )
     return all(value <= 1.0e-9 for value in violations.values())
 
 
@@ -1447,6 +1506,8 @@ def _v51_refine_last_variable_from_best_template(
     q_ap: int,
     front_alpha_cache: dict[tuple[float, tuple[float, ...], tuple[float, ...], float, int, int], tuple[float, float]] | None = None,
     apsis_cache: dict[tuple[float, tuple[float, ...], tuple[float, ...], str, int], tuple[float, np.ndarray, np.ndarray]] | None = None,
+    ignore_terminal_i: bool = False,
+    ignore_raan: bool = False,
 ) -> list[dict[str, Any]]:
     if minimize_scalar is None or not _v51_use_template_only_fast_path(config, front_count, fixed_rp, variable_indices):
         return []
@@ -1495,6 +1556,13 @@ def _v51_refine_last_variable_from_best_template(
         if not rec.get("success"):
             return 1.0e18
         rec_violations = _v51_feasibility_violations(config, rec)
+        if ignore_terminal_i or ignore_raan:
+            rec_violations = dict(rec_violations)
+            if ignore_terminal_i:
+                rec_violations["terminal_i_excess_deg"] = 0.0
+            if ignore_raan:
+                rec_violations["terminal_raan_excess_deg"] = 0.0
+                rec_violations["terminal_raan_delta_excess_deg"] = 0.0
         violation_sum = sum(v * v for v in rec_violations.values())
         if violation_sum > 0.0:
             return 1.0e12 * violation_sum + 1.0e9
@@ -1504,6 +1572,7 @@ def _v51_refine_last_variable_from_best_template(
     # Phase-jump analytical predictions + safeguarded 1D signed longitude-residual root finder
     all_candidates: list[dict[str, Any]] = []
     feasible_candidates: list[dict[str, Any]] = []
+    non_raan_feasible_candidates: list[dict[str, Any]] = []
     target_burn_index = variable_indices[variable_offset]
     burns_0 = best.get("burns") or []
     tol_lon = float(config["terminal_tolerance"]["lon_deg"])
@@ -1541,8 +1610,22 @@ def _v51_refine_last_variable_from_best_template(
                 if not rec.get("success"):
                     break
                 err_cur = float(rec["terminal"]["lon_error_deg"])
-                if _v51_is_feasible(config, rec):
+                if _v51_is_feasible(
+                    config,
+                    rec,
+                    ignore_terminal_i=ignore_terminal_i,
+                    ignore_raan=ignore_raan,
+                ):
                     feasible_candidates.append(rec)
+                    if abs(err_cur) <= early_tol:
+                        break
+                elif not ignore_raan and _v51_is_feasible(
+                    config,
+                    rec,
+                    ignore_terminal_i=ignore_terminal_i,
+                    ignore_raan=True,
+                ):
+                    non_raan_feasible_candidates.append(rec)
                     if abs(err_cur) <= early_tol:
                         break
                 continuous = abs(err_cur - err_prev) < 180.0
@@ -1586,6 +1669,15 @@ def _v51_refine_last_variable_from_best_template(
             "nfev": len(sim_cache),
         }
         return [best_feasible]
+
+    if non_raan_feasible_candidates:
+        best_non_raan = min(non_raan_feasible_candidates, key=lambda rec: _v51_rank_record(config, rec))
+        best_non_raan["optimizer"] = {
+            "method": "template_x3_phase_root_non_raan",
+            "success": True,
+            "nfev": len(sim_cache),
+        }
+        return [best_non_raan]
 
     # Single fallback bounded scalar optimization when analytical phase-root did not find a feasible point
     max_full_iter = min(24, int(config["hard_constraint_planner"]["local_maxiter"]))
@@ -1955,6 +2047,63 @@ def _v51_unique_record_summaries(config: dict[str, Any], records: list[dict[str,
     return unique
 
 
+def _v51_build_feasible_q_sequences(
+    config: dict[str, Any],
+    records: list[dict[str, Any]],
+    *,
+    include_infeasible_user: bool = False,
+) -> list[dict[str, Any]]:
+    re_km = float(config["earth"]["Re_km"])
+    raan_margin = pulse_raan_eligibility_margin_deg(config)
+    by_q: dict[tuple[int, ...], dict[str, Any]] = {}
+    for rec in records:
+        if not rec.get("success"):
+            continue
+        q_key = tuple([int(v) for v in rec.get("q_AA", [])] + [int(rec.get("q_AP", 0))])
+        prev = by_q.get(q_key)
+        if prev is None or _v51_rank_record(config, rec) < _v51_rank_record(config, prev):
+            by_q[q_key] = rec
+
+    entries: list[dict[str, Any]] = []
+    for q_key, rec in by_q.items():
+        pulse_feasible = _v51_is_feasible(config, rec)
+        continuous_eligible = pulse_feasible or _v51_is_feasible(
+            config,
+            rec,
+            raan_margin_deg=raan_margin,
+        )
+        if not (pulse_feasible or continuous_eligible or include_infeasible_user):
+            continue
+        terminal = rec["terminal"]
+        burns = list(rec.get("burns") or [])
+        entries.append(
+            {
+                "q_sequence": list(q_key),
+                "feasible": bool(pulse_feasible),
+                "pulse_feasible": bool(pulse_feasible),
+                "continuous_eligible": bool(continuous_eligible),
+                "propellant_kg": float(terminal["total_propellant_kg"]),
+                "total_dv_mps": float(terminal["total_dv_mps"]),
+                "lon_error_deg": float(terminal["lon_error_deg"]),
+                "max_burn_duration_min": float(terminal["max_total_burn_min"]),
+                "terminal_raan_deg": float(terminal.get("post_raan_deg", 0.0)),
+                "terminal_raan_delta_deg": float(terminal.get("raan_delta_deg", 0.0)),
+                "hp_targets_km": [float(value) - re_km for value in rec.get("rp_targets_km", [])],
+                "burns": [asdict(burn) for burn in burns],
+            }
+        )
+
+    entries.sort(
+        key=lambda item: (
+            0 if item["feasible"] else 1,
+            0 if item["continuous_eligible"] else 1,
+            float(item["propellant_kg"]),
+            tuple(int(v) for v in item["q_sequence"]),
+        )
+    )
+    return entries
+
+
 def _v51_scan_feasible_q_sequences(
     config: dict[str, Any],
     *,
@@ -1968,6 +2117,7 @@ def _v51_scan_feasible_q_sequences(
     front_count: int,
     scan_all_q: bool = False,
     ignore_terminal_i: bool = False,
+    ignore_raan: bool = False,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     phase_starts_by_q: dict[tuple[int, ...], list[np.ndarray]] = {}
@@ -2071,12 +2221,20 @@ def _v51_scan_feasible_q_sequences(
                                 q_ap=q_ap,
                                 front_alpha_cache=shared_front_alpha_cache,
                                 apsis_cache=shared_apsis_cache,
+                                ignore_terminal_i=ignore_terminal_i,
+                                ignore_raan=ignore_raan,
                             )
                         )
             feasible_records = [
                 rec
                 for rec in records
-                if rec.get("success") and _v51_is_feasible(config, rec, ignore_terminal_i=ignore_terminal_i)
+                if rec.get("success")
+                and _v51_is_feasible(
+                    config,
+                    rec,
+                    ignore_terminal_i=ignore_terminal_i,
+                    ignore_raan=ignore_raan,
+                )
             ]
             if not feasible_records:
                 continue

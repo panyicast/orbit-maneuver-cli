@@ -14,8 +14,10 @@ before changing these invariants.
 
 from __future__ import annotations
 
+import copy
+from dataclasses import replace
 import math
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 
@@ -26,7 +28,14 @@ from smart.services.maneuver_strategy.config import (
     _per_burn_apsis_offset_min,
     _terminal_raan_constraint,
     _terminal_raan_delta_constraint,
+    apply_user_q_sequence_override,
     normalize_design_maneuver_strategy_payload,
+    parse_q_sequence,
+)
+from smart.services.maneuver_strategy.constraints import (
+    continuous_candidate_rank_key,
+    continuous_terminal_lon_tolerance_deg,
+    evaluate_continuous_hard_constraints,
 )
 from smart.services.maneuver_strategy.low_thrust import (
     _append_continuous_orbit_history_row,
@@ -37,6 +46,7 @@ from smart.services.maneuver_strategy.low_thrust import (
 from smart.services.maneuver_strategy.models import (
     ContinuousThrustManeuverParameter,
     ContinuousThrustOptimizationResult,
+    DesignManeuverBurn,
     DesignManeuverResult,
 )
 from smart.services.maneuver_strategy.propagator import (
@@ -234,6 +244,10 @@ def _continuous_raan_violation_and_signed(
 
 def optimize_continuous_thrust_chain_parameters(
     result: DesignManeuverResult,
+    *,
+    include_orbit_history: bool = True,
+    final_step_override_s: float | None = None,
+    optimization_scope: str = "single_q",
 ) -> ContinuousThrustOptimizationResult:
     config = normalize_design_maneuver_strategy_payload(result.config)
     _require_j2_enabled(config)
@@ -245,9 +259,15 @@ def optimize_continuous_thrust_chain_parameters(
     time_step_s = max(1.0, float(continuous_cfg["time_step_s"]))
     yaw_step_deg = max(0.001, float(continuous_cfg["yaw_step_deg"]))
     search_integration_step_s = max(1.0, float(continuous_cfg["search_integration_step_s"]))
-    final_integration_step_s = max(0.5, float(continuous_cfg["final_integration_step_s"]))
-    apogee_q_sequence = _apogee_q_sequence(result)
-    q_ap = _phase_q_sequence(result)[3]
+    final_integration_step_s = max(
+        0.5,
+        float(final_step_override_s)
+        if final_step_override_s is not None
+        else float(continuous_cfg["final_integration_step_s"]),
+    )
+    phase_q = _phase_q_sequence(result)
+    apogee_q_sequence = (phase_q[0], phase_q[1], phase_q[2])
+    q_ap = phase_q[3]
 
     parameters, failed, total_propellant = _evaluate_continuous_chain(
         config,
@@ -278,13 +298,15 @@ def optimize_continuous_thrust_chain_parameters(
 
             def rank_tuple(
                 cand: tuple[list[ContinuousThrustManeuverParameter], list[str], float]
-            ) -> tuple[float, float, float]:
-                p_list, f_list, prop = cand
-                raan_viol, _ = _continuous_raan_violation_and_signed(config, p_list)
-                return (
-                    0.0 if not f_list else 1.0,
-                    len(f_list) + raan_viol,
+            ) -> tuple[float, float, float, float]:
+                p_list, _f_list, prop = cand
+                hc = evaluate_continuous_hard_constraints(config, p_list)
+                term_e = float(p_list[-1].post_e) if p_list else 0.0
+                return continuous_candidate_rank_key(
+                    hc["passed"],
+                    hc["violation_score"],
                     prop,
+                    terminal_e=term_e,
                 )
 
             best_cand = (parameters, failed, total_propellant)
@@ -370,26 +392,35 @@ def optimize_continuous_thrust_chain_parameters(
                 # Re-verify winning offset at full final_integration_step_s
                 omap_final = dict(base_offsets)
                 omap_final[burn_idx] = float(local_best_off)
-                try:
-                    full_cand = _evaluate_continuous_chain(
-                        config,
-                        burns,
-                        apogee_q_sequence,
-                        q_ap,
-                        omap_final,
-                        search_integration_step_s=search_integration_step_s,
-                        final_integration_step_s=final_integration_step_s,
-                    )
+                if abs(coarse_final_step_s - final_integration_step_s) <= 1.0e-9:
+                    full_cand = local_best
                     if rank_tuple(full_cand) < rank_tuple(best_cand):
                         best_cand = full_cand
                         winning_offsets = omap_final
-                except Exception:
-                    pass
+                else:
+                    try:
+                        full_cand = _evaluate_continuous_chain(
+                            config,
+                            burns,
+                            apogee_q_sequence,
+                            q_ap,
+                            omap_final,
+                            search_integration_step_s=search_integration_step_s,
+                            final_integration_step_s=final_integration_step_s,
+                        )
+                        if rank_tuple(full_cand) < rank_tuple(best_cand):
+                            best_cand = full_cand
+                            winning_offsets = omap_final
+                    except Exception:
+                        pass
 
             if winning_offsets is not None:
                 parameters, failed, total_propellant = best_cand
 
-    history_rows, burn_states = _build_continuous_orbit_history_and_burn_states(config, parameters)
+    if include_orbit_history:
+        history_rows, burn_states = _build_continuous_orbit_history_and_burn_states(config, parameters)
+    else:
+        history_rows, burn_states = [], {}
     return ContinuousThrustOptimizationResult(
         parameters=parameters,
         total_propellant_kg=total_propellant,
@@ -400,7 +431,354 @@ def optimize_continuous_thrust_chain_parameters(
         failed_constraints=failed,
         orbit_history_rows=history_rows,
         burn_states=burn_states,
+        selected_q_sequence=list(phase_q),
+        optimization_scope=str(optimization_scope or "single_q"),
     )
+
+
+def _plan_result_from_q_entry(
+    config: dict[str, Any],
+    entry: dict[str, Any],
+    base_plan: DesignManeuverResult | None = None,
+) -> DesignManeuverResult | None:
+    raw_burns = entry.get("burns")
+    if not isinstance(raw_burns, list) or len(raw_burns) < 5:
+        return None
+    burns = [
+        item if isinstance(item, DesignManeuverBurn) else DesignManeuverBurn(**dict(item))
+        for item in raw_burns
+        if isinstance(item, (dict, DesignManeuverBurn))
+    ]
+    if len(burns) < 5:
+        return None
+    q_seq = [int(v) for v in entry.get("q_sequence", [])]
+    summary = copy.deepcopy(base_plan.summary) if base_plan is not None else {}
+    summary["q_sequence"] = ",".join(str(v) for v in q_seq)
+    summary["optimized_propellant_kg"] = float(
+        entry.get("propellant_kg", sum(float(b.propellant_kg) for b in burns))
+    )
+    diag = dict(summary.get("phase_diagnostics", {})) if isinstance(summary.get("phase_diagnostics"), dict) else {}
+    diag["best_q_sequence"] = list(q_seq)
+    if "feasible" in entry:
+        diag["hard_constraint_feasible"] = bool(entry["feasible"])
+    summary["phase_diagnostics"] = diag
+    return DesignManeuverResult(
+        config=copy.deepcopy(config),
+        summary=summary,
+        burns=burns,
+        checks=list(base_plan.checks) if base_plan is not None else [],
+        warnings=list(base_plan.warnings) if base_plan is not None else [],
+    )
+
+
+def _summarize_q_evaluation(
+    config: dict[str, Any],
+    q_seq: list[int],
+    opt_res: ContinuousThrustOptimizationResult,
+    *,
+    violation_score: float,
+    selected: bool = False,
+) -> dict[str, Any]:
+    mv5 = opt_res.parameters[-1] if opt_res.parameters else None
+    raan_deg = float(mv5.post_raan_deg) if mv5 is not None else 0.0
+    raan_delta_deg = _wrap180(raan_deg - _initial_raan_deg(config)) if mv5 is not None else 0.0
+    max_dur = max((float(p.total_burn_time_min) for p in opt_res.parameters), default=0.0)
+    apsis_offsets = {
+        str(int(p.maneuver_index)): round(float(p.apsis_offset_min), 4)
+        for p in opt_res.parameters
+        if abs(float(p.apsis_offset_min)) > 1.0e-4
+    }
+    return {
+        "q_sequence": [int(v) for v in q_seq],
+        "hard_constraint_passed": bool(opt_res.hard_constraint_passed),
+        "failed_constraints": list(opt_res.failed_constraints),
+        "violation_score": float(violation_score),
+        "total_propellant_kg": float(opt_res.total_propellant_kg),
+        "terminal_raan_deg": raan_deg,
+        "terminal_raan_delta_deg": raan_delta_deg,
+        "max_burn_duration_min": max_dur,
+        "apsis_offsets_min": apsis_offsets,
+        "selected": bool(selected),
+    }
+
+
+def optimize_continuous_thrust_strategy(
+    config: dict[str, Any] | None,
+    *,
+    q_sequence: list[int] | tuple[int, ...] | str | None = None,
+    plan_result: DesignManeuverResult | None = None,
+    optimize_mode: str = "auto",
+    max_candidates: int | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> tuple[DesignManeuverResult, ContinuousThrustOptimizationResult]:
+    """Unified continuous-thrust optimization orchestrator.
+
+    Supports two modes:
+      - Mode A (Global Optimal across all feasible/eligible q sequences):
+        when ``optimize_mode`` is ``"auto"`` or ``"global"`` and no explicit
+        ``q_sequence`` or user pattern is specified.
+      - Mode B (User-specified q sequence or single_plan):
+        when ``q_sequence`` is provided, ``config["apsis"]["pattern_mode"] == "user"``,
+        or ``optimize_mode`` is ``"user_q"`` / ``"single_plan"``.
+    """
+    from smart.services.maneuver_strategy.phase_planner import plan_design_maneuver_strategy
+    from smart.services.maneuver_strategy.q_search import find_feasible_q_sequences
+
+    if config is not None:
+        cfg = normalize_design_maneuver_strategy_payload(config)
+    elif plan_result is not None:
+        cfg = normalize_design_maneuver_strategy_payload(plan_result.config)
+    else:
+        cfg = normalize_design_maneuver_strategy_payload({})
+
+    mode_norm = str(optimize_mode or "auto").strip().lower()
+    explicit_q = parse_q_sequence(q_sequence) if q_sequence not in (None, "", []) else []
+
+    is_user_pattern = str(cfg["apsis"].get("pattern_mode", "auto")) == "user"
+    cfg_q_aa = [int(v) for v in cfg["hard_constraint_planner"].get("q_AA_user", [])]
+    cfg_q_ap = cfg["hard_constraint_planner"].get("q_AP_user")
+    if is_user_pattern and cfg_q_aa and cfg_q_ap is not None:
+        config_user_q = list(cfg_q_aa) + [int(cfg_q_ap)]
+    elif is_user_pattern and cfg["apsis"].get("q_sequence_user"):
+        seq_u = [int(v) for v in cfg["apsis"]["q_sequence_user"]]
+        config_user_q = seq_u if len(seq_u) >= 2 else []
+    else:
+        config_user_q = []
+
+    use_single_mode = (
+        bool(explicit_q)
+        or mode_norm in ("single_plan", "user_q")
+        or (mode_norm == "auto" and is_user_pattern and (bool(config_user_q) or bool(cfg_q_aa)))
+    )
+
+    if use_single_mode:
+        target_q = explicit_q or config_user_q
+        if mode_norm == "single_plan" and not explicit_q and plan_result is not None:
+            scope = "single_q"
+            selected_plan = DesignManeuverResult(
+                config=copy.deepcopy(cfg),
+                summary=copy.deepcopy(plan_result.summary),
+                burns=list(plan_result.burns),
+                checks=list(plan_result.checks),
+                warnings=list(plan_result.warnings),
+            )
+            target_q = list(_phase_q_sequence(selected_plan))
+        else:
+            scope = "user_q"
+            user_cfg = apply_user_q_sequence_override(cfg, target_q) if len(target_q) >= 2 else copy.deepcopy(cfg)
+            selected_plan = None
+            if plan_result is not None and target_q:
+                if list(_phase_q_sequence(plan_result)) == target_q and len(plan_result.burns) >= 5:
+                    selected_plan = DesignManeuverResult(
+                        config=user_cfg,
+                        summary=copy.deepcopy(plan_result.summary),
+                        burns=list(plan_result.burns),
+                        checks=list(plan_result.checks),
+                        warnings=list(plan_result.warnings),
+                    )
+                else:
+                    diag = plan_result.summary.get("phase_diagnostics", {})
+                    for entry in diag.get("feasible_q_sequences", []) if isinstance(diag, dict) else []:
+                        if isinstance(entry, dict) and [int(v) for v in entry.get("q_sequence", [])] == target_q:
+                            selected_plan = _plan_result_from_q_entry(user_cfg, entry, plan_result)
+                            if selected_plan is not None:
+                                break
+            if selected_plan is None:
+                if progress_callback is not None:
+                    progress_callback(1, 3, f"正在生成指定 q 序列 {target_q} 脉冲初值...")
+                selected_plan = plan_design_maneuver_strategy(user_cfg)
+                target_q = list(_phase_q_sequence(selected_plan))
+
+        if progress_callback is not None:
+            progress_callback(2, 3, f"正在执行指定 q 序列 {target_q} 连续推力高精度优化...")
+        opt_res = optimize_continuous_thrust_chain_parameters(
+            selected_plan,
+            include_orbit_history=True,
+            optimization_scope=scope,
+        )
+        hc = evaluate_continuous_hard_constraints(selected_plan.config, opt_res.parameters)
+        eval_row = _summarize_q_evaluation(
+            selected_plan.config,
+            target_q,
+            opt_res,
+            violation_score=hc["violation_score"],
+            selected=True,
+        )
+        opt_res = replace(
+            opt_res,
+            selected_q_sequence=list(target_q),
+            optimization_scope=scope,
+            q_sequence_evaluations=[eval_row],
+        )
+        return selected_plan, opt_res
+
+    # Mode A: Global optimal across all continuous-eligible q sequences
+    candidates: list[tuple[list[int], DesignManeuverResult]] = []
+    seen_q: set[tuple[int, ...]] = set()
+
+    if plan_result is not None:
+        diag = plan_result.summary.get("phase_diagnostics", {})
+        raw_q_list = diag.get("feasible_q_sequences", []) if isinstance(diag, dict) else []
+        for entry in raw_q_list:
+            if not isinstance(entry, dict):
+                continue
+            if not bool(entry.get("continuous_eligible", entry.get("feasible", True))):
+                continue
+            q_seq = [int(v) for v in entry.get("q_sequence", [])]
+            q_key = tuple(q_seq)
+            if len(q_seq) < 2 or q_key in seen_q:
+                continue
+            cand_plan = _plan_result_from_q_entry(cfg, entry, plan_result)
+            if cand_plan is not None:
+                seen_q.add(q_key)
+                candidates.append((q_seq, cand_plan))
+        if not candidates and len(plan_result.burns) >= 5:
+            # Older plan_result without embedded feasible_q_sequences: fall through to scan below,
+            # but keep plan_result as a guaranteed candidate.
+            pass
+
+    if not candidates:
+        if progress_callback is not None:
+            progress_callback(1, 5, "正在扫描全部可行 q 序列脉冲初值...")
+        q_entries = find_feasible_q_sequences(cfg, include_burns=True)
+        for entry in q_entries:
+            q_seq = [int(v) for v in entry.get("q_sequence", [])]
+            q_key = tuple(q_seq)
+            if len(q_seq) < 2 or q_key in seen_q:
+                continue
+            cand_plan = _plan_result_from_q_entry(cfg, entry, plan_result)
+            if cand_plan is not None:
+                seen_q.add(q_key)
+                candidates.append((q_seq, cand_plan))
+
+    if plan_result is not None and len(plan_result.burns) >= 5:
+        base_q = list(_phase_q_sequence(plan_result))
+        if tuple(base_q) not in seen_q:
+            base_copy = DesignManeuverResult(
+                config=copy.deepcopy(cfg),
+                summary=copy.deepcopy(plan_result.summary),
+                burns=list(plan_result.burns),
+                checks=list(plan_result.checks),
+                warnings=list(plan_result.warnings),
+            )
+            seen_q.add(tuple(base_q))
+            candidates.insert(0, (base_q, base_copy))
+
+    if not candidates:
+        fallback_plan = plan_result if (plan_result is not None and len(plan_result.burns) >= 5) else plan_design_maneuver_strategy(cfg)
+        base_q = list(_phase_q_sequence(fallback_plan))
+        candidates = [(base_q, fallback_plan)]
+
+    cand_limit = (
+        max(0, int(max_candidates))
+        if max_candidates is not None
+        else max(0, int(cfg["continuous_thrust_optimizer"].get("max_global_q_candidates", 12)))
+    )
+    if cand_limit > 0 and len(candidates) > cand_limit:
+        candidates = candidates[:cand_limit]
+
+    if len(candidates) == 1:
+        only_q, only_plan = candidates[0]
+        if progress_callback is not None:
+            progress_callback(2, 5, f"正在执行 q 序列 {only_q} 连续推力高精度优化...")
+        opt_res = optimize_continuous_thrust_chain_parameters(
+            only_plan,
+            include_orbit_history=True,
+            optimization_scope="global_all_q",
+        )
+        hc = evaluate_continuous_hard_constraints(cfg, opt_res.parameters)
+        eval_row = _summarize_q_evaluation(
+            cfg,
+            only_q,
+            opt_res,
+            violation_score=hc["violation_score"],
+            selected=True,
+        )
+        opt_res = replace(
+            opt_res,
+            selected_q_sequence=list(only_q),
+            optimization_scope="global_all_q",
+            q_sequence_evaluations=[eval_row],
+        )
+        return only_plan, opt_res
+
+    evaluated: list[tuple[tuple[float, float, float, float], list[int], DesignManeuverResult, ContinuousThrustOptimizationResult, dict[str, Any]]] = []
+    total_cands = len(candidates)
+    for idx, (q_seq, cand_plan) in enumerate(candidates, start=1):
+        if progress_callback is not None:
+            progress_callback(
+                idx,
+                total_cands + 2,
+                f"正在快速评估候选 q 序列 {q_seq} ({idx}/{total_cands})...",
+            )
+        try:
+            fast_opt = optimize_continuous_thrust_chain_parameters(
+                cand_plan,
+                include_orbit_history=False,
+                final_step_override_s=60.0,
+                optimization_scope="global_all_q",
+            )
+        except Exception:
+            continue
+        hc = evaluate_continuous_hard_constraints(cfg, fast_opt.parameters)
+        term_e = float(fast_opt.parameters[-1].post_e) if fast_opt.parameters else 0.0
+        rank_key = continuous_candidate_rank_key(
+            hc["passed"],
+            hc["violation_score"],
+            fast_opt.total_propellant_kg,
+            terminal_e=term_e,
+        )
+        evaluated.append((rank_key, q_seq, cand_plan, fast_opt, hc))
+
+    if not evaluated:
+        raise ValueError("全局连续推力优化未能对任何候选 q 序列生成有效解。")
+
+    evaluated.sort(key=lambda item: item[0])
+    _win_rank, win_q, win_plan, _win_fast_opt, _win_fast_hc = evaluated[0]
+
+    if progress_callback is not None:
+        progress_callback(
+            total_cands + 1,
+            total_cands + 2,
+            f"正在对全局最优 q 序列 {win_q} 执行 10s 高精度复算...",
+        )
+    final_opt = optimize_continuous_thrust_chain_parameters(
+        win_plan,
+        include_orbit_history=True,
+        optimization_scope="global_all_q",
+    )
+    final_hc = evaluate_continuous_hard_constraints(cfg, final_opt.parameters)
+
+    q_evals: list[dict[str, Any]] = []
+    for _rank, q_seq, _c_plan, fast_opt, hc in evaluated:
+        if q_seq == win_q:
+            q_evals.append(
+                _summarize_q_evaluation(
+                    cfg,
+                    win_q,
+                    final_opt,
+                    violation_score=final_hc["violation_score"],
+                    selected=True,
+                )
+            )
+        else:
+            q_evals.append(
+                _summarize_q_evaluation(
+                    cfg,
+                    q_seq,
+                    fast_opt,
+                    violation_score=hc["violation_score"],
+                    selected=False,
+                )
+            )
+
+    final_opt = replace(
+        final_opt,
+        selected_q_sequence=list(win_q),
+        optimization_scope="global_all_q",
+        q_sequence_evaluations=q_evals,
+    )
+    return win_plan, final_opt
 
 
 def _phase_q_sequence(result: DesignManeuverResult) -> tuple[int, int, int, int]:
@@ -1092,44 +1470,8 @@ def _append_history(
 
 
 def _failed_constraints(config: dict[str, Any], parameters: list[ContinuousThrustManeuverParameter]) -> list[str]:
-    if len(parameters) < 5:
-        return ["连续推力参数"]
-    failed: list[str] = []
-    mv4 = parameters[3]
-    mv5 = parameters[4]
-    re_km = float(config["earth"]["Re_km"])
-    sync_a_km = float(config["target"]["a_km"])
-    target_i_deg = float(config["target"]["i_deg"])
-    tolerance = config["terminal_tolerance"]
-    if abs(mv4.post_a_km * (1.0 - mv4.post_e) - re_km - (sync_a_km - re_km)) > 0.05:
-        failed.append("MV4近地点高度")
-    if abs(mv4.post_i_deg - target_i_deg) > float(tolerance["i_deg"]):
-        failed.append("MV4倾角")
-    if abs(mv5.post_a_km - sync_a_km) > float(tolerance["a_km"]):
-        failed.append("MV5半长轴")
-    lon_tolerance_deg = _continuous_terminal_lon_tolerance_deg(config)
-    if abs(_wrap180(mv5.cutoff_longitude_deg_e - float(config["target"]["lon_degE"]))) > lon_tolerance_deg:
-        failed.append("MV5熄火经度")
-    if not all(item.duration_ok for item in parameters):
-        failed.append("总点火时长")
-    for item in parameters:
-        if _has_per_burn_longitude_window(config, item.maneuver_index) and not item.longitude_ok:
-            failed.append(f"MV{item.maneuver_index}经度窗口")
-    raan_enabled, raan_window = _terminal_raan_constraint(config)
-    if raan_enabled and not _in_window(mv5.post_raan_deg, raan_window):
-        failed.append("末次点火后升交点赤经")
-    raan_delta_enabled, raan_delta_window = _terminal_raan_delta_constraint(config)
-    if raan_delta_enabled:
-        raan_delta = _wrap180(mv5.post_raan_deg - _initial_raan_deg(config))
-        if _linear_range_excess(raan_delta, raan_delta_window) > 1.0e-9:
-            failed.append("末次点火后RAAN变化量")
-    return failed
+    return list(evaluate_continuous_hard_constraints(config, parameters)["failed_constraints"])
 
 
 def _continuous_terminal_lon_tolerance_deg(config: dict[str, Any]) -> float:
-    continuous_cfg = config.get("continuous_thrust_optimizer", {})
-    if isinstance(continuous_cfg, dict):
-        value = continuous_cfg.get("terminal_lon_tolerance_deg")
-        if value is not None:
-            return max(0.0, float(value))
-    return 0.01
+    return continuous_terminal_lon_tolerance_deg(config)

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+from typing import Any, Callable
+
 from .config import (
+    apply_user_q_sequence_override,
     config_from_orbital_elements,
     default_design_maneuver_strategy_payload,
     normalize_design_maneuver_strategy_payload,
+    parse_q_sequence,
 )
 from .constants import (
     BEIJING_OFFSET,
@@ -13,6 +17,12 @@ from .constants import (
     MU_EARTH_KM3_S2,
     OMEGA_EARTH_RAD_S,
     R_EARTH_KM,
+)
+from .constraints import (
+    continuous_candidate_rank_key,
+    continuous_terminal_lon_tolerance_deg,
+    evaluate_continuous_hard_constraints,
+    pulse_raan_eligibility_margin_deg,
 )
 from .exporters import (
     continuous_thrust_result_to_maneuver_strategy_payload,
@@ -33,6 +43,30 @@ from .phase_planner import plan_design_maneuver_strategy
 from .propagator import initial_design_maneuver_subsatellite_longitude_deg_e
 from .q_search import find_feasible_q_sequences
 
+
+def optimize_continuous_thrust_strategy(
+    config: dict[str, Any] | None,
+    *,
+    q_sequence: list[int] | tuple[int, ...] | str | None = None,
+    plan_result: DesignManeuverResult | None = None,
+    optimize_mode: str = "auto",
+    max_candidates: int | None = None,
+    progress_callback: Callable[[int, int, str], None] | None = None,
+) -> tuple[DesignManeuverResult, ContinuousThrustOptimizationResult]:
+    from smart.services.design_continuous_thrust_optimizer import (
+        optimize_continuous_thrust_strategy as _optimize_strategy,
+    )
+
+    return _optimize_strategy(
+        config,
+        q_sequence=q_sequence,
+        plan_result=plan_result,
+        optimize_mode=optimize_mode,
+        max_candidates=max_candidates,
+        progress_callback=progress_callback,
+    )
+
+
 __all__ = [
     "BEIJING_OFFSET",
     "CONTINUOUS_THRUST_ORBIT_HISTORY_COLUMNS",
@@ -45,17 +79,24 @@ __all__ = [
     "MU_EARTH_KM3_S2",
     "OMEGA_EARTH_RAD_S",
     "R_EARTH_KM",
+    "apply_user_q_sequence_override",
     "config_from_orbital_elements",
+    "continuous_candidate_rank_key",
+    "continuous_terminal_lon_tolerance_deg",
     "continuous_thrust_result_from_payload",
     "continuous_thrust_result_to_maneuver_strategy_payload",
     "continuous_thrust_result_to_payload",
     "default_design_maneuver_strategy_payload",
     "design_maneuver_result_from_payload",
     "design_maneuver_result_to_payload",
+    "evaluate_continuous_hard_constraints",
     "export_continuous_thrust_maneuver_strategy_xlsx",
     "export_continuous_thrust_orbit_history_csv",
     "find_feasible_q_sequences",
     "initial_design_maneuver_subsatellite_longitude_deg_e",
     "normalize_design_maneuver_strategy_payload",
+    "optimize_continuous_thrust_strategy",
+    "parse_q_sequence",
     "plan_design_maneuver_strategy",
+    "pulse_raan_eligibility_margin_deg",
 ]

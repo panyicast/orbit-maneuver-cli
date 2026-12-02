@@ -88,6 +88,9 @@ class ContinuousThrustOptimizationResult:
     failed_constraints: list[str]
     orbit_history_rows: list[dict[str, Any]]
     burn_states: dict[int, dict[str, Any]] = field(default_factory=dict)
+    selected_q_sequence: list[int] = field(default_factory=list)
+    optimization_scope: str = "single_q"
+    q_sequence_evaluations: list[dict[str, Any]] = field(default_factory=list)
 
 
 def design_maneuver_result_to_payload(result: DesignManeuverResult) -> dict[str, Any]:
@@ -131,6 +134,9 @@ def continuous_thrust_result_to_payload(result: ContinuousThrustOptimizationResu
         "yaw_step_deg": float(result.yaw_step_deg),
         "hard_constraint_passed": bool(result.hard_constraint_passed),
         "failed_constraints": list(result.failed_constraints),
+        "selected_q_sequence": [int(v) for v in result.selected_q_sequence],
+        "optimization_scope": str(result.optimization_scope or "single_q"),
+        "q_sequence_evaluations": [dict(item) for item in result.q_sequence_evaluations],
     }
     if result.burn_states:
         serialized_states: dict[str, dict[str, Any]] = {}
@@ -180,6 +186,18 @@ def continuous_thrust_result_from_payload(payload: dict[str, Any] | None) -> Con
                 "v_cutoff": [float(v) for v in raw_val["v_cutoff"]],
                 "mass_cutoff": float(raw_val["mass_cutoff"]),
             }
+    raw_selected_q = payload.get("selected_q_sequence", [])
+    selected_q = (
+        [int(v) for v in raw_selected_q]
+        if isinstance(raw_selected_q, (list, tuple))
+        else []
+    )
+    raw_q_evals = payload.get("q_sequence_evaluations", [])
+    q_evals = (
+        [dict(item) for item in raw_q_evals if isinstance(item, dict)]
+        if isinstance(raw_q_evals, list)
+        else []
+    )
     return ContinuousThrustOptimizationResult(
         parameters=[
             ContinuousThrustManeuverParameter(**dict(item))
@@ -194,4 +212,7 @@ def continuous_thrust_result_from_payload(payload: dict[str, Any] | None) -> Con
         failed_constraints=[str(item) for item in failed_constraints_payload],
         orbit_history_rows=[],
         burn_states=burn_states,
+        selected_q_sequence=selected_q,
+        optimization_scope=str(payload.get("optimization_scope") or "single_q"),
+        q_sequence_evaluations=q_evals,
     )

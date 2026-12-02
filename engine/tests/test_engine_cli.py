@@ -590,3 +590,118 @@ def test_single_burn_off_apsis_raan_delta_constraint(tmp_path: Path) -> None:
     assert abs(float(mv5["post_i_deg"]) - 6.0) <= 0.01
     assert abs(_wrap180(float(mv5["cutoff_longitude_deg_e"]) - 120.0)) <= 0.01
     assert abs(float(cont_res["parameters"][2]["apsis_offset_min"])) > 1.0
+
+
+def test_pulse_all_feasible_q_sequences_and_raan_delta_no_false_rejection() -> None:
+    f4_cfg = json.loads((PRESETS_F4 / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+
+    # 1. Default F4 auto pulse plan enumerates all feasible q sequences (including [3,3,2,0] and [3,3,3,0])
+    plan_res = engine_cli.dispatch_request({"command": "maneuver_plan", "payload": {"config": f4_cfg}})
+    diag = plan_res["summary"]["phase_diagnostics"]
+    plan_q_list = diag["feasible_q_sequences"]
+    plan_q_seqs = [entry["q_sequence"] for entry in plan_q_list]
+    assert [3, 3, 2, 0] in plan_q_seqs
+    assert [3, 3, 3, 0] in plan_q_seqs
+    for entry in plan_q_list:
+        assert "propellant_kg" in entry
+        assert "terminal_raan_deg" in entry
+        assert "terminal_raan_delta_deg" in entry
+        assert "continuous_eligible" in entry
+        assert len(entry["burns"]) == 5
+
+    # 2. Standalone maneuver_q_sequences matches and returns enriched metadata
+    q_res = engine_cli.dispatch_request({"command": "maneuver_q_sequences", "payload": {"config": f4_cfg}})
+    q_seqs = [entry["q_sequence"] for entry in q_res["sequences"]]
+    assert [3, 3, 2, 0] in q_seqs
+    assert [3, 3, 3, 0] in q_seqs
+    assert all("propellant_kg" in item and "continuous_eligible" in item for item in q_res["sequences"])
+
+    # 3. RAAN-delta constraint + allow_off_apsis_burn must NOT be falsely rejected in two-body scan
+    raan_cfg = json.loads(json.dumps(f4_cfg))
+    raan_cfg["target"]["raan_delta_constraint_enabled"] = True
+    raan_cfg["target"]["raan_delta_window_deg"] = [-60.5, -59.5]
+    raan_cfg["apsis"]["allow_off_apsis_burn"] = True
+    raan_cfg["apsis"]["off_apsis_burn_indices"] = [1, 2, 3]
+    raan_cfg["apsis"]["off_apsis_max_offset_min"] = 45.0
+
+    raan_q_res = engine_cli.dispatch_request({"command": "maneuver_q_sequences", "payload": {"config": raan_cfg}})
+    raan_q_seqs = [entry["q_sequence"] for entry in raan_q_res["sequences"]]
+    assert len(raan_q_seqs) >= 1, "Expected continuous-eligible q sequences under ΔRAAN + off-apsis"
+    assert [3, 3, 2, 0] in raan_q_seqs
+
+
+def test_continuous_thrust_global_optimal_across_all_q(tmp_path: Path) -> None:
+    f4_cfg = json.loads((PRESETS_F4 / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+    # Ensure auto mode with no user q pinned
+    f4_cfg["apsis"]["pattern_mode"] = "auto"
+
+    opt_res = engine_cli.dispatch_request(
+        {
+            "command": "maneuver_optimize",
+            "payload": {
+                "config": f4_cfg,
+                "output_dir": str(tmp_path / "global_opt"),
+                "satellite_name": "F4_Global",
+                "export_xlsx": False,
+            },
+        }
+    )
+    assert opt_res["optimization_scope"] == "global_all_q"
+    cont = opt_res["continuous_result"]
+    assert cont["optimization_scope"] == "global_all_q"
+    assert cont["hard_constraint_passed"] is True, cont["failed_constraints"]
+
+    evals = opt_res["q_sequence_evaluations"]
+    assert len(evals) >= 2
+    selected_rows = [row for row in evals if row["selected"]]
+    assert len(selected_rows) == 1
+    winner = selected_rows[0]
+    assert winner["q_sequence"] == opt_res["selected_q_sequence"]
+    assert winner["q_sequence"] == cont["selected_q_sequence"]
+    assert winner["hard_constraint_passed"] is True
+
+    # Winner must have <= propellant of every other feasible candidate
+    for row in evals:
+        if row["hard_constraint_passed"] and not row["selected"]:
+            assert winner["total_propellant_kg"] <= row["total_propellant_kg"] + 1.0e-3
+
+
+def test_continuous_thrust_user_specified_q_sequence_optimal(tmp_path: Path) -> None:
+    f4_cfg = json.loads((PRESETS_F4 / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+    f4_cfg["apsis"]["pattern_mode"] = "auto"
+
+    prop_by_q: dict[tuple[int, ...], float] = {}
+    for target_q in ([3, 3, 2, 0], [3, 3, 3, 0]):
+        opt_res = engine_cli.dispatch_request(
+            {
+                "command": "maneuver_optimize",
+                "payload": {
+                    "config": f4_cfg,
+                    "q_sequence": target_q,
+                    "output_dir": str(tmp_path / f"user_{'_'.join(map(str, target_q))}"),
+                    "satellite_name": "F4_UserQ",
+                    "export_xlsx": False,
+                },
+            }
+        )
+        assert opt_res["optimization_scope"] == "user_q"
+        assert opt_res["selected_q_sequence"] == target_q
+        cont = opt_res["continuous_result"]
+        assert cont["optimization_scope"] == "user_q"
+        assert cont["selected_q_sequence"] == target_q
+        assert cont["hard_constraint_passed"] is True, f"{target_q} failed: {cont['failed_constraints']}"
+        assert len(opt_res["q_sequence_evaluations"]) == 1
+        assert opt_res["q_sequence_evaluations"][0]["q_sequence"] == target_q
+        assert opt_res["q_sequence_evaluations"][0]["selected"] is True
+
+        mv4 = cont["parameters"][3]
+        mv5 = cont["parameters"][4]
+        assert abs(float(mv5["post_a_km"]) - 42164.2) <= 1.0
+        assert float(mv5["post_e"]) <= 2.0e-4
+        assert abs(float(mv4["post_i_deg"]) - 6.0) <= 0.01
+        lon_err = ((float(mv5["cutoff_longitude_deg_e"]) - 120.0 + 180.0) % 360.0) - 180.0
+        assert abs(lon_err) <= 0.01
+        prop_by_q[tuple(target_q)] = float(cont["total_propellant_kg"])
+
+    assert prop_by_q[(3, 3, 2, 0)] > 0.0
+    assert prop_by_q[(3, 3, 3, 0)] > 0.0

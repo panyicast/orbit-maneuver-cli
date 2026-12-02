@@ -40,6 +40,7 @@ import scipy  # noqa: E402
 
 from smart.services.design_maneuver_strategy import (  # noqa: E402
     ContinuousThrustOptimizationResult,
+    apply_user_q_sequence_override,
     continuous_thrust_result_from_payload,
     continuous_thrust_result_to_maneuver_strategy_payload,
     continuous_thrust_result_to_payload,
@@ -51,6 +52,7 @@ from smart.services.design_maneuver_strategy import (  # noqa: E402
     find_feasible_q_sequences,
     normalize_design_maneuver_strategy_payload,
     optimize_continuous_thrust_model_parameters,
+    optimize_continuous_thrust_strategy,
     plan_design_maneuver_strategy,
 )
 from smart.services.earth_orientation import format_utc, greenwich_angle_at_utc, parse_utc  # noqa: E402
@@ -188,6 +190,8 @@ def _handle_q_sequences(payload: dict[str, Any]) -> dict[str, Any]:
 
 def _handle_maneuver_plan(payload: dict[str, Any]) -> dict[str, Any]:
     config = normalize_design_maneuver_strategy_payload(payload.get("config"))
+    if payload.get("q_sequence") not in (None, "", []):
+        config = apply_user_q_sequence_override(config, payload["q_sequence"])
     feasibility_only = bool(payload.get("feasibility_only", False))
     _emit_progress(1, 3, "正在执行 V5.1 脉冲变轨策略规划...")
     result = plan_design_maneuver_strategy(config, feasibility_only=feasibility_only)
@@ -324,24 +328,32 @@ def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
     sat_name = str(payload.get("satellite_name") or "SMART_Sat").strip() or "SMART_Sat"
     export_xlsx = bool(payload.get("export_xlsx", False))
 
+    q_sequence = payload.get("q_sequence")
+    optimize_mode = str(payload.get("optimize_mode") or "auto")
+    max_candidates = payload.get("max_candidates")
+
+    base_plan = None
     if payload.get("plan_result"):
         _emit_progress(1, 5, "正在载入脉冲规划结果...")
-        plan_result = design_maneuver_result_from_payload(payload["plan_result"])
-        if payload.get("config"):
-            plan_result = design_maneuver_result_from_payload(
-                {
-                    **design_maneuver_result_to_payload(plan_result),
-                    "config": normalize_design_maneuver_strategy_payload(payload["config"]),
-                }
-            )
+        base_plan = design_maneuver_result_from_payload(payload["plan_result"])
+        config = (
+            normalize_design_maneuver_strategy_payload(payload["config"])
+            if payload.get("config")
+            else normalize_design_maneuver_strategy_payload(base_plan.config)
+        )
     else:
         config = normalize_design_maneuver_strategy_payload(payload.get("config"))
-        _emit_progress(1, 5, "正在执行脉冲变轨规划...")
-        plan_result = plan_design_maneuver_strategy(config)
 
-    _emit_progress(2, 5, "正在执行 MV1~MV5 连续推力链参数优化...")
+    _emit_progress(2, 5, "正在执行连续推力变轨策略优化...")
+    plan_result, opt_result = optimize_continuous_thrust_strategy(
+        config,
+        q_sequence=q_sequence,
+        plan_result=base_plan,
+        optimize_mode=optimize_mode,
+        max_candidates=max_candidates,
+        progress_callback=_emit_progress,
+    )
     config = normalize_design_maneuver_strategy_payload(plan_result.config)
-    opt_result = optimize_continuous_thrust_model_parameters(plan_result)
 
     _emit_progress(4, 5, "正在导出轨迹历史、策略配置与 STK .e 星历...")
     orbit_csv_path = export_continuous_thrust_orbit_history_csv(opt_result, out_dir / "full_orbit_history.csv")
@@ -378,6 +390,9 @@ def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "plan_result": design_maneuver_result_to_payload(plan_result),
         "continuous_result": continuous_thrust_result_to_payload(opt_result),
+        "selected_q_sequence": [int(v) for v in opt_result.selected_q_sequence],
+        "optimization_scope": str(opt_result.optimization_scope),
+        "q_sequence_evaluations": [dict(item) for item in opt_result.q_sequence_evaluations],
         "maneuver_strategy": strategy_payload,
         "initial_raan_deg": initial_raan_deg,
         "astrogator_burns": astrogator_burns,

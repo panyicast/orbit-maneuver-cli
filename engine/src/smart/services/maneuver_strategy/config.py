@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timedelta, timezone
 import math
 from typing import Any
@@ -174,6 +175,8 @@ def default_design_maneuver_strategy_payload() -> dict[str, Any]:
             "final_integration_step_s": 10.0,
             "history_sample_interval_s": 60.0,
             "terminal_lon_tolerance_deg": 0.01,
+            "max_global_q_candidates": 12,
+            "pulse_raan_margin_deg": 2.5,
         },
         "hard_constraint_planner": {
             "enabled": True,
@@ -267,10 +270,18 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
             "final_integration_step_s",
             "history_sample_interval_s",
             "terminal_lon_tolerance_deg",
+            "pulse_raan_margin_deg",
         ),
     }.items():
         for key in keys:
             result[section][key] = float(result[section].get(key, defaults[section][key]))
+
+    cont_opt_cfg = result["continuous_thrust_optimizer"]
+    cont_opt_cfg["pulse_raan_margin_deg"] = max(0.0, float(cont_opt_cfg.get("pulse_raan_margin_deg", 2.5)))
+    cont_opt_cfg["max_global_q_candidates"] = max(
+        0,
+        int(cont_opt_cfg.get("max_global_q_candidates", defaults["continuous_thrust_optimizer"]["max_global_q_candidates"])),
+    )
 
     hard_cfg = result["hard_constraint_planner"]
     hard_defaults = defaults["hard_constraint_planner"]
@@ -643,3 +654,50 @@ def config_from_orbital_elements(
     if mass_kg is not None:
         config["initial"]["m0_kg"] = float(mass_kg)
     return normalize_design_maneuver_strategy_payload(config)
+
+
+def parse_q_sequence(q_sequence: Any) -> list[int]:
+    """Parse a q-sequence from list/tuple/comma-separated string into ints.
+
+    For V5.1 supersynchronous transfer with N burns (N >= 3), q_sequence has
+    length N - 1: the first N - 2 entries are apogee-to-apogee revolutions (>= 1),
+    and the last entry is apogee-to-perigee revolutions (>= 0).
+    """
+    if q_sequence in (None, ""):
+        return []
+    if isinstance(q_sequence, str):
+        raw_items = q_sequence.replace(";", ",").split(",")
+    elif isinstance(q_sequence, (list, tuple)):
+        raw_items = list(q_sequence)
+    else:
+        raise ValueError(f"Invalid q_sequence format: {q_sequence!r}")
+    values: list[int] = []
+    for raw in raw_items:
+        if raw in (None, ""):
+            continue
+        text = str(raw).strip()
+        if not text:
+            continue
+        values.append(int(float(text)))
+    return values
+
+
+def apply_user_q_sequence_override(
+    config: dict[str, Any] | None,
+    q_sequence: Any,
+) -> dict[str, Any]:
+    """Return a normalized copy of ``config`` pinned to the given ``q_sequence``."""
+    parsed = parse_q_sequence(q_sequence)
+    if len(parsed) < 2:
+        raise ValueError(f"q_sequence 至少需要 2 个元素（例如 [3, 3, 2, 0]），实际收到: {q_sequence!r}")
+    q_aa = [max(1, int(v)) for v in parsed[:-1]]
+    q_ap = max(0, int(parsed[-1]))
+    updated = copy.deepcopy(normalize_design_maneuver_strategy_payload(config))
+    updated["apsis"]["pattern_mode"] = "user"
+    updated["apsis"]["q_sequence_user"] = list(q_aa)
+    updated["hard_constraint_planner"]["q_AA_user"] = list(q_aa)
+    updated["hard_constraint_planner"]["q_AP_user"] = int(q_ap)
+    total_count = len(q_aa) + 2
+    updated["maneuver_count"]["user"] = total_count
+    updated["planner"]["maneuver_count_user"] = total_count
+    return normalize_design_maneuver_strategy_payload(updated)

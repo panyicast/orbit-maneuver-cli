@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import asdict
 import math
 from typing import Any
 
@@ -8,16 +9,25 @@ import numpy as np
 
 from smart.logging import get_logger
 from .config import _classify_orbit, _first_post_a_control_km, normalize_design_maneuver_strategy_payload
+from .constraints import pulse_raan_eligibility_margin_deg
 from .phase_planner import _estimate_design_single_burn_dv, _estimate_tail_delta_v, _estimate_total_delta_v, _recommend_count, plan_design_maneuver_strategy
 from .propagator import _find_initial_burn_event, _initial_state_km, _rv_to_coe
 from .v51_planner import _v51_apogee_to_rp_i, _v51_apogee_to_rp_i_failure_message, _v51_q_aa_candidates, _v51_scan_feasible_q_sequences, _v51_template_points, _v51_validate_fixed_rp, _v51_variable_bounds
 
 _log = get_logger(__name__)
 
-def find_feasible_q_sequences(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
+def find_feasible_q_sequences(
+    payload: dict[str, Any] | None,
+    *,
+    include_burns: bool = False,
+) -> list[dict[str, Any]]:
     source_config = copy.deepcopy(normalize_design_maneuver_strategy_payload(payload))
     fast_candidates = _find_feasible_q_sequences_two_body(source_config)
-    return _j2_validate_q_sequence_candidates(source_config, fast_candidates)
+    return _j2_validate_q_sequence_candidates(
+        source_config,
+        fast_candidates,
+        include_burns=include_burns,
+    )
 
 
 def _find_feasible_q_sequences_two_body(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -111,12 +121,19 @@ def _find_feasible_q_sequences_two_body(payload: dict[str, Any] | None) -> list[
         front_count=front_count,
         scan_all_q=True,
         ignore_terminal_i=True,
+        ignore_raan=True,
     )
 
 
-def _j2_validate_q_sequence_candidates(config: dict[str, Any], candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _j2_validate_q_sequence_candidates(
+    config: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    *,
+    include_burns: bool = False,
+) -> list[dict[str, Any]]:
     validated: list[dict[str, Any]] = []
     seen: set[tuple[int, ...]] = set()
+    raan_margin = pulse_raan_eligibility_margin_deg(config)
     for candidate in candidates:
         q_sequence = [int(value) for value in candidate.get("q_sequence", [])]
         if len(q_sequence) < 2:
@@ -139,20 +156,57 @@ def _j2_validate_q_sequence_candidates(config: dict[str, Any], candidates: list[
             _log.debug("J2 q-sequence validation rejected %s: %s", q_sequence, exc)
             continue
         diagnostics = result.summary.get("phase_diagnostics", {})
-        if not bool(diagnostics.get("hard_constraint_feasible", False)):
+        pulse_feasible = bool(diagnostics.get("hard_constraint_feasible", False))
+        violations = diagnostics.get("hard_constraint_violations", {})
+        if pulse_feasible:
+            continuous_eligible = True
+        elif isinstance(violations, dict) and violations:
+            non_raan_ok = all(
+                float(val) <= 1.0e-9
+                for vkey, val in violations.items()
+                if vkey not in ("terminal_raan_excess_deg", "terminal_raan_delta_excess_deg")
+            )
+            raan_ok = float(violations.get("terminal_raan_excess_deg", 0.0)) <= raan_margin + 1.0e-9
+            raan_delta_ok = float(violations.get("terminal_raan_delta_excess_deg", 0.0)) <= raan_margin + 1.0e-9
+            continuous_eligible = bool(non_raan_ok and raan_ok and raan_delta_ok)
+        else:
+            continuous_eligible = False
+        if not (pulse_feasible or continuous_eligible):
             continue
         terminal_errors = result.summary.get("terminal_errors", {})
         hp_targets = diagnostics.get("optimized_hp_targets_km", [])
-        validated.append(
-            {
-                "q_sequence": q_sequence,
-                "lon_error_deg": float(terminal_errors.get("lon_deg", 0.0)),
-                "max_burn_duration_min": max((float(burn.total_burn_time_min) for burn in result.burns), default=0.0),
-                "hp_targets_km": [float(value) for value in hp_targets] if isinstance(hp_targets, list) else [],
-                "j2_validated": True,
-                "two_body_lon_error_deg": float(candidate.get("lon_error_deg", 0.0)),
-                "two_body_max_burn_duration_min": float(candidate.get("max_burn_duration_min", 0.0)),
-            }
+        propellant_kg = float(
+            result.summary.get(
+                "optimized_propellant_kg",
+                sum(float(burn.propellant_kg) for burn in result.burns),
+            )
         )
-    validated.sort(key=lambda item: tuple(int(value) for value in item["q_sequence"]))
+        total_dv_mps = sum(float(burn.delta_v_mps) for burn in result.burns)
+        entry: dict[str, Any] = {
+            "q_sequence": q_sequence,
+            "feasible": pulse_feasible,
+            "pulse_feasible": pulse_feasible,
+            "continuous_eligible": continuous_eligible,
+            "propellant_kg": propellant_kg,
+            "total_dv_mps": total_dv_mps,
+            "lon_error_deg": float(terminal_errors.get("lon_deg", 0.0)),
+            "max_burn_duration_min": max((float(burn.total_burn_time_min) for burn in result.burns), default=0.0),
+            "terminal_raan_deg": float(result.summary.get("terminal_raan_deg", 0.0)),
+            "terminal_raan_delta_deg": float(result.summary.get("terminal_raan_delta_deg", 0.0)),
+            "hp_targets_km": [float(value) for value in hp_targets] if isinstance(hp_targets, list) else [],
+            "j2_validated": True,
+            "two_body_lon_error_deg": float(candidate.get("lon_error_deg", 0.0)),
+            "two_body_max_burn_duration_min": float(candidate.get("max_burn_duration_min", 0.0)),
+        }
+        if include_burns:
+            entry["burns"] = [asdict(burn) for burn in result.burns]
+        validated.append(entry)
+    validated.sort(
+        key=lambda item: (
+            0 if item["pulse_feasible"] else 1,
+            0 if item["continuous_eligible"] else 1,
+            float(item["propellant_kg"]),
+            tuple(int(value) for value in item["q_sequence"]),
+        )
+    )
     return validated

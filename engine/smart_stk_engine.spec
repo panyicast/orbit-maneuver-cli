@@ -55,6 +55,7 @@ hiddenimports = [
     "smart.services.maneuver_strategy",
     "smart.services.maneuver_strategy.constants",
     "smart.services.maneuver_strategy.config",
+    "smart.services.maneuver_strategy.constraints",
     "smart.services.maneuver_strategy.models",
     "smart.services.maneuver_strategy.propagator",
     "smart.services.maneuver_strategy.v51_planner",
