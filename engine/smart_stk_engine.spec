@@ -71,6 +71,9 @@ hiddenimports = [
     "smart.services.maneuver_strategy.egm2008_coeffs",
     "smart.services.maneuver_strategy.hpop_force_model",
     "smart.services.maneuver_strategy.hpop_verifier",
+    "smart.services.maneuver_strategy.initial_state",
+    "smart.services.maneuver_strategy.contingency_replanner",
+    "smart.services.maneuver_strategy.monte_carlo",
 ]
 
 a = Analysis(

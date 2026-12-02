@@ -362,6 +362,52 @@ def _plan_v51_hard_constrained(
     return DesignManeuverResult(config=config, summary=summary, burns=burns, checks=checks, warnings=warnings)
 
 
+def _v51_preferred_rp_schedule(
+    config: dict[str, Any],
+    front_count: int,
+    fixed_rp: dict[int, float],
+    apogee_radius: float,
+) -> list[float]:
+    rp0 = float(config["initial"]["a_km"]) * (1.0 - float(config["initial"]["e"]))
+    target_rp = float(config["target"]["a_km"]) * (1.0 - float(config["target"]["e"]))
+    if front_count == 3:
+        span = max(1.0, target_rp - rp0)
+        return [rp0 + f * span for f in (0.105, 0.229, 0.491)]
+    mu = float(config["earth"]["mu_km3_s2"])
+    ra_eff = max(apogee_radius, target_rp + 1.0)
+
+    def _v_at_rp(rp_val: float) -> float:
+        return math.sqrt(max(1.0e-9, mu * (2.0 / ra_eff - 2.0 / (ra_eff + rp_val))))
+
+    anchors: list[tuple[int, float]] = [(0, rp0)]
+    for k_fix in sorted(fixed_rp):
+        if 1 <= k_fix <= front_count:
+            anchors.append((k_fix, float(fixed_rp[k_fix])))
+    anchors.append((front_count + 1, target_rp))
+
+    pref = [0.0] * front_count
+    for seg_i in range(len(anchors) - 1):
+        i_lo, rp_lo = anchors[seg_i]
+        i_hi, rp_hi = anchors[seg_i + 1]
+        if 1 <= i_lo <= front_count:
+            pref[i_lo - 1] = rp_lo
+        v_lo = _v_at_rp(rp_lo)
+        v_hi = _v_at_rp(rp_hi)
+        span_steps = max(1, i_hi - i_lo)
+        for step_k in range(1, span_steps):
+            idx_burn = i_lo + step_k
+            if not (1 <= idx_burn <= front_count):
+                continue
+            vk = v_lo + (step_k / float(span_steps)) * (v_hi - v_lo)
+            denom = 2.0 / ra_eff - (vk * vk) / mu
+            if denom > 1.0e-12:
+                rpk = 2.0 / denom - ra_eff
+            else:
+                rpk = rp_lo + (rp_hi - rp_lo) * (step_k / float(span_steps))
+            pref[idx_burn - 1] = max(rp_lo + 100.0, min(rp_hi - 100.0, rpk))
+    return pref
+
+
 def _v51_phase_chain_template_points(
     config: dict[str, Any],
     *,
@@ -373,12 +419,95 @@ def _v51_phase_chain_template_points(
     q_aa: tuple[int, ...],
     q_ap: int,
 ) -> list[np.ndarray]:
-    if front_count != 3 or len(q_aa) != 3 or not variable_indices:
+    if front_count < 1 or len(q_aa) != front_count or not variable_indices:
         return []
     _elapsed, first_r, _first_v, first_lon = first
     apogee_radius = float(np.linalg.norm(first_r))
     rp0 = float(config["initial"]["a_km"]) * (1.0 - float(config["initial"]["e"]))
     target_rp = float(config["target"]["a_km"]) * (1.0 - float(config["target"]["e"]))
+    span = max(1.0, target_rp - rp0)
+    mu = float(config["earth"]["mu_km3_s2"])
+    earth_rot_deg_per_min = math.degrees(float(config["earth"]["omega_e_rad_s"]) * 60.0)
+    supersync_cfg = config.get("supersynchronous_transfer", {})
+    if bool(supersync_cfg.get("tail_fixed_enabled", True)) and float(supersync_cfg.get("a_tail_apogee_plus_fixed_km", 0.0)) > 0.0:
+        a_tail_est = float(supersync_cfg["a_tail_apogee_plus_fixed_km"])
+    else:
+        a_tail_est = 0.5 * (apogee_radius + target_rp)
+    t_tail_min = 2.0 * math.pi * math.sqrt(max(1.0, a_tail_est**3 / mu)) / 60.0
+    target_lon_deg = float(config["target"]["lon_degE"])
+    lon_last_ideal = (target_lon_deg - 180.0 + earth_rot_deg_per_min * (float(q_ap) + 0.5) * t_tail_min) % 360.0
+
+    if front_count != 3:
+        pref_rps = _v51_preferred_rp_schedule(config, front_count, fixed_rp, apogee_radius)
+        pref_fracs = [(val - rp0) / span for val in pref_rps]
+        grid_n = 25 if front_count <= 2 else 17
+        wins = [_burn_longitude_window(config, burn_idx, kind="planning") for burn_idx in range(2, front_count + 2)]
+        grids = [_v51_burn_lon_grid(config, burn_idx, grid_n) for burn_idx in range(2, front_count + 2)]
+        if _in_window(lon_last_ideal, wins[-1]):
+            grids[-1] = [lon_last_ideal] + [val for val in grids[-1] if abs(_wrap180(val - lon_last_ideal)) > 0.5]
+
+        # Beam search over front_count phase steps: state = (score, prev_lon, rp_list, lon_list)
+        beam: list[tuple[float, float, list[float], list[float]]] = [(0.0, float(first_lon), [], [])]
+        beam_width = 60 if front_count <= 3 else 40
+        for step_idx in range(front_count):
+            burn_num = step_idx + 1
+            q_step = int(q_aa[step_idx])
+            win_next = wins[step_idx]
+            next_grid = grids[step_idx]
+            pref_rp = pref_rps[step_idx]
+            pref_f = pref_fracs[step_idx]
+            is_last = step_idx == front_count - 1
+            next_beam: list[tuple[float, float, list[float], list[float]]] = []
+            for acc_score, prev_lon, rp_list, lon_list in beam:
+                prev_rp = rp_list[-1] if rp_list else rp0
+                if burn_num in fixed_rp:
+                    rp_val = float(fixed_rp[burn_num])
+                    if not (prev_rp + 1.0 <= rp_val <= target_rp - 1.0):
+                        continue
+                    a_step = 0.5 * (apogee_radius + rp_val)
+                    p_min = 2.0 * math.pi * math.sqrt(max(1.0, a_step**3 / mu)) / 60.0
+                    lon_next = (prev_lon - earth_rot_deg_per_min * float(q_step) * p_min) % 360.0
+                    step_pen = (_window_distance(lon_next, win_next) ** 2) / 1.0e4
+                    if is_last:
+                        step_pen += (_wrap180(lon_next - lon_last_ideal) / 45.0) ** 2
+                    next_beam.append((acc_score + step_pen, lon_next, rp_list + [rp_val], lon_list + [lon_next]))
+                else:
+                    for lon_next in next_grid:
+                        rp_val = _v51_phase_chain_rp_for_step(
+                            config,
+                            prev_lon,
+                            lon_next,
+                            q_step,
+                            apogee_radius,
+                            preferred_rp_km=pref_rp,
+                        )
+                        if rp_val is None or rp_val <= prev_rp + 50.0 or rp_val >= target_rp - 50.0:
+                            continue
+                        frac = (rp_val - rp0) / span
+                        step_pen = (frac - pref_f) ** 2 + (_window_distance(lon_next, win_next) ** 2) / 1.0e4
+                        if is_last:
+                            step_pen += (_wrap180(lon_next - lon_last_ideal) / 45.0) ** 2
+                        next_beam.append((acc_score + step_pen, lon_next, rp_list + [rp_val], lon_list + [lon_next]))
+            if not next_beam:
+                return []
+            next_beam.sort(key=lambda item: item[0])
+            beam = next_beam[:beam_width]
+
+        result_gen: list[np.ndarray] = []
+        seen_gen: set[tuple[float, ...]] = set()
+        limit_gen = min(3, max(1, int(config["hard_constraint_planner"]["max_local_starts_per_sequence"])))
+        for _sc, _ln, rp_full, _lons in beam:
+            x = np.asarray([rp_full[index - 1] for index in variable_indices], dtype=float)
+            if any(float(val) < low - 1.0e-6 or float(val) > high + 1.0e-6 for val, (low, high) in zip(x, bounds)):
+                continue
+            key = tuple(round(float(val), 1) for val in x)
+            if key in seen_gen:
+                continue
+            seen_gen.add(key)
+            result_gen.append(x)
+            if len(result_gen) >= limit_gen:
+                break
+        return result_gen
 
     grid2 = _v51_burn_lon_grid(config, 2, 25)
     grid3 = _v51_burn_lon_grid(config, 3, 25)
@@ -387,20 +516,10 @@ def _v51_phase_chain_template_points(
     win3 = _burn_longitude_window(config, 3, kind="planning")
     win4 = _burn_longitude_window(config, 4, kind="planning")
 
-    mu = float(config["earth"]["mu_km3_s2"])
-    earth_rot_deg_per_min = math.degrees(float(config["earth"]["omega_e_rad_s"]) * 60.0)
-    supersync_cfg = config.get("supersynchronous_transfer", {})
-    if bool(supersync_cfg.get("tail_fixed_enabled", True)) and float(supersync_cfg.get("a_tail_apogee_plus_fixed_km", 0.0)) > 0.0:
-        a4_est = float(supersync_cfg["a_tail_apogee_plus_fixed_km"])
-    else:
-        a4_est = 0.5 * (apogee_radius + target_rp)
-    t4_min = 2.0 * math.pi * math.sqrt(max(1.0, a4_est**3 / mu)) / 60.0
-    target_lon_deg = float(config["target"]["lon_degE"])
-    lon4_ideal = (target_lon_deg - 180.0 + earth_rot_deg_per_min * (float(q_ap) + 0.5) * t4_min) % 360.0
+    lon4_ideal = lon_last_ideal
     if _in_window(lon4_ideal, win4):
         grid4 = [lon4_ideal] + [val for val in grid4 if abs(_wrap180(val - lon4_ideal)) > 0.5]
 
-    span = max(1.0, target_rp - rp0)
     pref_rp1 = rp0 + 0.105 * span
     pref_rp2 = rp0 + 0.229 * span
     pref_rp3 = rp0 + 0.491 * span
@@ -522,20 +641,19 @@ def _v51_phase_chain_q_score(
     fixed_rp: dict[int, float],
     q_aa: tuple[int, ...],
 ) -> float:
-    if len(q_aa) != 3:
+    if len(q_aa) < 1:
         return 1.0e9
     _elapsed, first_r, _first_v, first_lon = first
     rp0 = float(config["initial"]["a_km"]) * (1.0 - float(config["initial"]["e"]))
-    target_rp = float(config["target"]["a_km"]) * (1.0 - float(config["target"]["e"]))
-    span = max(1.0, target_rp - rp0)
     apogee_radius = float(np.linalg.norm(first_r))
     mu = float(config["earth"]["mu_km3_s2"])
     earth_rot_deg_per_min = math.degrees(float(config["earth"]["omega_e_rad_s"]) * 60.0)
+    pref_rps = _v51_preferred_rp_schedule(config, len(q_aa), fixed_rp, apogee_radius)
     lon = float(first_lon)
     previous_rp = rp0
     score = 0.0
-    for index, (fraction, q) in enumerate(zip((0.105, 0.229, 0.491), q_aa), start=1):
-        rp = float(fixed_rp.get(index, rp0 + span * fraction))
+    for index, (pref_rp, q) in enumerate(zip(pref_rps, q_aa), start=1):
+        rp = float(fixed_rp.get(index, pref_rp))
         if rp <= previous_rp + 1.0:
             score += 1.0e6
         previous_rp = rp

@@ -57,7 +57,13 @@ TAIL_FULL_REFINEMENT_CANDIDATES = 4
 
 
 
-from smart.services.maneuver_strategy.config import MISSION_MODE_SUPERSYNC_5BURN
+from smart.services.thrust_direction import seed_yaw_for_attitude_mode
+from smart.services.maneuver_strategy.config import (
+    MISSION_MODE_SUPERSYNC_5BURN,
+    MISSION_MODE_SUPERSYNC_NA1P,
+    is_supersync_mode,
+    resolve_mission_mode,
+)
 from smart.services.maneuver_strategy.ct_common import (
     _append_history,
     _best_from_grid,
@@ -77,7 +83,7 @@ from smart.services.maneuver_strategy.ct_common import (
 def _evaluate_continuous_chain(
     config: dict[str, Any],
     burns: list[Any],
-    apogee_q_sequence: tuple[int, int, int],
+    apogee_q_sequence: tuple[int, ...],
     q_ap: int,
     offsets_min: dict[int, float] | None = None,
     *,
@@ -93,8 +99,9 @@ def _evaluate_continuous_chain(
     mass_kg = float(config["initial"]["m0_kg"])
     parameters: list[ContinuousThrustManeuverParameter] = []
     prev_pre_apsis = False
+    front_count = max(1, len(burns) - 2)
 
-    for burn_position in range(3):
+    for burn_position in range(front_count):
         burn = burns[burn_position]
         burn_idx = int(burn.index)
         if burn_position == 0:
@@ -121,6 +128,8 @@ def _evaluate_continuous_chain(
         target_a_km = float(
             burn.target_post_a_km if burn.target_post_a_km is not None else burn.post_a_km
         )
+        r_seed_s, v_seed_s = _propagate_state_to_elapsed(config, r, v, elapsed_s, event_s)
+        seed_yaw_deg = seed_yaw_for_attitude_mode(config, burn_idx, r_seed_s, v_seed_s, float(burn.alpha_deg))
         candidate = _evaluate_apogee_candidate(
             config,
             r,
@@ -130,7 +139,7 @@ def _evaluate_continuous_chain(
             burn,
             target_a_km,
             nominal_start_s,
-            float(burn.alpha_deg),
+            seed_yaw_deg,
             integration_step_s=final_integration_step_s,
         )
         if candidate is None:
@@ -145,7 +154,7 @@ def _evaluate_continuous_chain(
                 candidate,
                 target_a_km,
                 nominal_start_s,
-                float(burn.alpha_deg),
+                seed_yaw_deg,
                 mode="偏拱点链路优化" if abs(offset_min) > 1.0e-6 else "固定链路优化",
                 objective_formula="m",
                 apsis_offset_min=actual_mid_offset_min,
@@ -157,9 +166,9 @@ def _evaluate_continuous_chain(
         mass_kg = float(candidate["post_mass_kg"])
         prev_pre_apsis = elapsed_s < event_s and float(np.dot(r, v)) > 0.0
 
-    mv4_burn = burns[3]
+    mv4_burn = burns[-2]
     final_burn = burns[-1]
-    q_step4 = apogee_q_sequence[2] + (1 if prev_pre_apsis else 0)
+    q_step4 = apogee_q_sequence[front_count - 1] + (1 if prev_pre_apsis else 0)
     mv4_event_s, _mv4_event_r, _mv4_event_v = _next_apsis(
         config,
         r,
@@ -230,8 +239,8 @@ def optimize_continuous_thrust_chain_parameters(
     config = normalize_design_maneuver_strategy_payload(result.config)
     _require_j2_enabled(config)
     burns = sorted(result.burns, key=lambda item: item.index)
-    if len(burns) < 5:
-        raise ValueError("连续推力链路优化需要至少 5 次脉冲规划点火。")
+    if len(burns) < 3:
+        raise ValueError("超同步连续推力链路优化需要至少 3 次脉冲规划点火。")
 
     continuous_cfg = config["continuous_thrust_optimizer"]
     time_step_s = max(1.0, float(continuous_cfg["time_step_s"]))
@@ -243,9 +252,10 @@ def optimize_continuous_thrust_chain_parameters(
         if final_step_override_s is not None
         else float(continuous_cfg["final_integration_step_s"]),
     )
-    phase_q = _phase_q_sequence(result)
-    apogee_q_sequence = (phase_q[0], phase_q[1], phase_q[2])
-    q_ap = phase_q[3]
+    front_count = len(burns) - 2
+    phase_q = _phase_q_sequence(result, expected_front_count=front_count)
+    apogee_q_sequence = tuple(phase_q[:-1])
+    q_ap = int(phase_q[-1])
 
     parameters, failed, total_propellant = _evaluate_continuous_chain(
         config,
@@ -268,8 +278,8 @@ def optimize_continuous_thrust_chain_parameters(
         max_offset = max(0.0, float(config["apsis"].get("off_apsis_max_offset_min", 45.0)))
         candidate_indices = [
             int(idx)
-            for idx in config["apsis"].get("off_apsis_burn_indices", [1, 2, 3])
-            if 1 <= int(idx) <= 3
+            for idx in config["apsis"].get("off_apsis_burn_indices", list(range(1, front_count + 1)))
+            if 1 <= int(idx) <= front_count
         ]
         if max_offset > 1.0e-6 and candidate_indices:
             coarse_final_step_s = max(final_integration_step_s, 60.0)
@@ -291,7 +301,7 @@ def optimize_continuous_thrust_chain_parameters(
             winning_offsets: dict[int, float] | None = None
 
             for burn_idx in candidate_indices:
-                base_offsets = {1: 0.0, 2: 0.0, 3: 0.0}
+                base_offsets = {idx_i: 0.0 for idx_i in range(1, front_count + 1)}
                 eval_cache: dict[float, tuple[list[ContinuousThrustManeuverParameter], list[str], float] | None] = {}
 
                 def eval_off(off_min: float) -> tuple[list[ContinuousThrustManeuverParameter], list[str], float] | None:
@@ -464,6 +474,9 @@ def optimize_supersync_5burn_continuous_strategy(
         or (mode_norm == "auto" and is_user_pattern and (bool(config_user_q) or bool(cfg_q_aa)))
     )
 
+    resolved_mode = resolve_mission_mode(cfg)
+    if not is_supersync_mode(resolved_mode):
+        resolved_mode = MISSION_MODE_SUPERSYNC_5BURN
     if use_single_mode:
         target_q = explicit_q or config_user_q
         if mode_norm == "single_plan" and not explicit_q and plan_result is not None:
@@ -478,10 +491,10 @@ def optimize_supersync_5burn_continuous_strategy(
             target_q = list(_phase_q_sequence(selected_plan))
         else:
             scope = "user_q"
-            user_cfg = apply_user_q_sequence_override(cfg, target_q) if len(target_q) >= 2 else copy.deepcopy(cfg)
+            user_cfg = apply_user_q_sequence_override(cfg, target_q, mission_mode=resolved_mode) if len(target_q) >= 2 else copy.deepcopy(cfg)
             selected_plan = None
             if plan_result is not None and target_q:
-                if list(_phase_q_sequence(plan_result)) == target_q and len(plan_result.burns) >= 5:
+                if list(_phase_q_sequence(plan_result)) == target_q and len(plan_result.burns) >= 3:
                     selected_plan = DesignManeuverResult(
                         config=user_cfg,
                         summary=copy.deepcopy(plan_result.summary),
@@ -493,13 +506,13 @@ def optimize_supersync_5burn_continuous_strategy(
                     diag = plan_result.summary.get("phase_diagnostics", {})
                     for entry in diag.get("feasible_q_sequences", []) if isinstance(diag, dict) else []:
                         if isinstance(entry, dict) and [int(v) for v in entry.get("q_sequence", [])] == target_q:
-                            selected_plan = _plan_result_from_q_entry(user_cfg, entry, plan_result)
+                            selected_plan = _plan_result_from_q_entry(user_cfg, entry, plan_result, min_burns=3)
                             if selected_plan is not None:
                                 break
             if selected_plan is None:
                 if progress_callback is not None:
                     progress_callback(1, 3, f"正在生成指定 q 序列 {target_q} 脉冲初值...")
-                selected_plan = plan_design_maneuver_strategy(user_cfg)
+                selected_plan = plan_design_maneuver_strategy(user_cfg, mission_mode=resolved_mode)
                 target_q = list(_phase_q_sequence(selected_plan))
 
         if progress_callback is not None:
@@ -509,7 +522,7 @@ def optimize_supersync_5burn_continuous_strategy(
             include_orbit_history=True,
             optimization_scope=scope,
         )
-        hc = evaluate_continuous_hard_constraints(selected_plan.config, opt_res.parameters)
+        hc = evaluate_continuous_hard_constraints(selected_plan.config, opt_res.parameters, mission_mode=resolved_mode)
         eval_row = _summarize_q_evaluation(
             selected_plan.config,
             target_q,
@@ -523,7 +536,7 @@ def optimize_supersync_5burn_continuous_strategy(
             selected_q_sequence=list(target_q),
             optimization_scope=scope,
             q_sequence_evaluations=[eval_row],
-            mission_mode=MISSION_MODE_SUPERSYNC_5BURN,
+            mission_mode=resolved_mode,
         )
         return selected_plan, opt_res
 
@@ -543,30 +556,28 @@ def optimize_supersync_5burn_continuous_strategy(
             q_key = tuple(q_seq)
             if len(q_seq) < 2 or q_key in seen_q:
                 continue
-            cand_plan = _plan_result_from_q_entry(cfg, entry, plan_result)
+            cand_plan = _plan_result_from_q_entry(cfg, entry, plan_result, min_burns=3)
             if cand_plan is not None:
                 seen_q.add(q_key)
                 candidates.append((q_seq, cand_plan))
-        if not candidates and len(plan_result.burns) >= 5:
-            # Older plan_result without embedded feasible_q_sequences: fall through to scan below,
-            # but keep plan_result as a guaranteed candidate.
+        if not candidates and len(plan_result.burns) >= 3:
             pass
 
     if not candidates:
         if progress_callback is not None:
             progress_callback(1, 5, "正在扫描全部可行 q 序列脉冲初值...")
-        q_entries = find_feasible_q_sequences(cfg, include_burns=True)
+        q_entries = find_feasible_q_sequences(cfg, include_burns=True, mission_mode=resolved_mode)
         for entry in q_entries:
             q_seq = [int(v) for v in entry.get("q_sequence", [])]
             q_key = tuple(q_seq)
             if len(q_seq) < 2 or q_key in seen_q:
                 continue
-            cand_plan = _plan_result_from_q_entry(cfg, entry, plan_result)
+            cand_plan = _plan_result_from_q_entry(cfg, entry, plan_result, min_burns=3)
             if cand_plan is not None:
                 seen_q.add(q_key)
                 candidates.append((q_seq, cand_plan))
 
-    if plan_result is not None and len(plan_result.burns) >= 5:
+    if plan_result is not None and len(plan_result.burns) >= 3:
         base_q = list(_phase_q_sequence(plan_result))
         if tuple(base_q) not in seen_q:
             base_copy = DesignManeuverResult(
@@ -580,7 +591,7 @@ def optimize_supersync_5burn_continuous_strategy(
             candidates.insert(0, (base_q, base_copy))
 
     if not candidates:
-        fallback_plan = plan_result if (plan_result is not None and len(plan_result.burns) >= 5) else plan_design_maneuver_strategy(cfg)
+        fallback_plan = plan_result if (plan_result is not None and len(plan_result.burns) >= 3) else plan_design_maneuver_strategy(cfg, mission_mode=resolved_mode)
         base_q = list(_phase_q_sequence(fallback_plan))
         candidates = [(base_q, fallback_plan)]
 
@@ -588,13 +599,13 @@ def optimize_supersync_5burn_continuous_strategy(
         cfg,
         candidates,
         optimize_continuous_thrust_chain_parameters,
-        mission_mode=MISSION_MODE_SUPERSYNC_5BURN,
+        mission_mode=resolved_mode,
         max_candidates=max_candidates,
         progress_callback=progress_callback,
     )
 
 
-def _phase_q_sequence(result: DesignManeuverResult) -> tuple[int, int, int, int]:
+def _phase_q_sequence(result: DesignManeuverResult, *, expected_front_count: int | None = None) -> tuple[int, ...]:
     raw = str(result.summary.get("q_sequence", "") or "")
     values: list[int] = []
     for part in raw.split(","):
@@ -605,16 +616,19 @@ def _phase_q_sequence(result: DesignManeuverResult) -> tuple[int, int, int, int]
             values.append(int(part))
         except ValueError:
             continue
-    q0 = max(1, values[0]) if len(values) >= 1 else FALLBACK_APOGEE_Q_SEQUENCE[0]
-    q1 = max(1, values[1]) if len(values) >= 2 else FALLBACK_APOGEE_Q_SEQUENCE[1]
-    q2 = max(1, values[2]) if len(values) >= 3 else FALLBACK_APOGEE_Q_SEQUENCE[2]
-    q_ap = max(0, values[3]) if len(values) >= 4 else 0
-    return (q0, q1, q2, q_ap)
+    front_n = expected_front_count if expected_front_count is not None else max(1, len(result.burns) - 2) if result.burns else 3
+    if len(values) >= front_n + 1:
+        q_aa = [max(1, v) for v in values[:front_n]]
+        q_ap = max(0, values[front_n])
+        return tuple(q_aa + [q_ap])
+    q_aa = [max(1, values[i]) if i < len(values) else 3 for i in range(front_n)]
+    q_ap = max(0, values[front_n]) if len(values) > front_n else 0
+    return tuple(q_aa + [q_ap])
 
 
-def _apogee_q_sequence(result: DesignManeuverResult) -> tuple[int, int, int]:
-    q0, q1, q2, _q_ap = _phase_q_sequence(result)
-    return (q0, q1, q2)
+def _apogee_q_sequence(result: DesignManeuverResult) -> tuple[int, ...]:
+    pq = _phase_q_sequence(result)
+    return tuple(pq[:-1])
 
 
 def _optimize_tail_for_longitude_and_eccentricity(
@@ -651,6 +665,7 @@ def _optimize_tail_for_longitude_and_eccentricity(
 
     center_s = max(float(elapsed_s), float(mv4_center_start_s))
     r_center, v_center = _propagate_state_to_elapsed(config, r, v, elapsed_s, center_s)
+    mv4_seed_yaw_deg = seed_yaw_for_attitude_mode(config, int(mv4_burn.index), r_center, v_center, float(mv4_burn.alpha_deg))
     mv4_start_cache: dict[float, tuple[np.ndarray, np.ndarray]] = {round(center_s, 4): (r_center, v_center)}
 
     def get_mv4_start(offset_min: float) -> tuple[float, np.ndarray, np.ndarray]:
@@ -693,7 +708,7 @@ def _optimize_tail_for_longitude_and_eccentricity(
                 mass_kg,
                 mv4_burn,
                 target_a_km,
-                float(mv4_burn.alpha_deg) + float(yaw_delta_deg),
+                mv4_seed_yaw_deg + float(yaw_delta_deg),
                 "m",
                 integration_step_s=step_s,
             )
@@ -763,9 +778,9 @@ def _optimize_tail_for_longitude_and_eccentricity(
             target_i_deg=target_i_deg,
             lon_tolerance_deg=lon_tol,
             i_tolerance_deg=i_tol,
-            max_iters=7,
-            max_doff=8.0,
-            max_dyaw=3.0,
+            max_iters=9,
+            max_doff=12.0,
+            max_dyaw=4.0,
             offset_fd=0.25,
             yaw_fd=0.1,
             stop_tol_factor=2.0,
@@ -923,8 +938,8 @@ def _solve_tail_constraints_2d_newton(
         delta = delta / trust_scale
         improved = False
         for scale in (1.0, 0.5, 0.25, 0.1):
-            candidate_offset = max(-30.0, min(30.0, best_offset + float(delta[0]) * scale))
-            candidate_yaw = max(-15.0, min(15.0, best_yaw_delta + float(delta[1]) * scale))
+            candidate_offset = max(-60.0, min(60.0, best_offset + float(delta[0]) * scale))
+            candidate_yaw = max(-25.0, min(25.0, best_yaw_delta + float(delta[1]) * scale))
             candidate_residual, cand_item = residual(candidate_offset, candidate_yaw, fd_probe=True)
             if candidate_residual is None:
                 continue
@@ -994,6 +1009,7 @@ def _optimize_final_perigee_burn_for_eccentricity(
 
     anchor_s = max(float(elapsed_s), float(center_start_s))
     r_anchor, v_anchor = _propagate_state_to_elapsed(config, r, v, elapsed_s, anchor_s)
+    yaw_angle_deg = seed_yaw_for_attitude_mode(config, int(burn.index), r_anchor, v_anchor, float(burn.alpha_deg))
     state_cache: dict[float, tuple[np.ndarray, np.ndarray]] = {round(anchor_s, 4): (r_anchor, v_anchor)}
     cand_cache: dict[float, dict[str, Any] | None] = {}
 
@@ -1019,6 +1035,7 @@ def _optimize_final_perigee_burn_for_eccentricity(
             target_a_km,
             yaw_angle_deg,
             integration_step_s=integration_step_s,
+            burn_index=int(burn.index),
         )
         if burn_result is None:
             cand_cache[off_key] = None

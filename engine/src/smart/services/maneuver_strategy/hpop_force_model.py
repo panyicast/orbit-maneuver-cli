@@ -474,6 +474,18 @@ def _third_body_geom_tuple(
     return geom
 
 
+def active_earth_fixed_frame_at_et(epoch_et: float) -> str:
+    """Return the Earth-fixed frame used by SPICE at ``epoch_et`` ('ITRF93' or 'IAU_EARTH')."""
+    if _SPICE_MOD is None:
+        ensure_hpop_spice_loaded()
+    spice = _SPICE_MOD
+    try:
+        spice.pxform("J2000", "ITRF93", float(epoch_et))
+        return "ITRF93"
+    except Exception:
+        return "IAU_EARTH"
+
+
 def j2000_to_itrf93_rot_tuple(
     epoch_et: float,
 ) -> tuple[float, float, float, float, float, float, float, float, float]:

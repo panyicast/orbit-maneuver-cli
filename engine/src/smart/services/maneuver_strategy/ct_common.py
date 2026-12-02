@@ -254,6 +254,13 @@ def _parameter_from_candidate(
         optimization_mode=mode,
         post_raan_deg=float(candidate.get("post_raan_deg", 0.0)),
         apsis_offset_min=float(apsis_offset_min),
+        attitude_mode=str(candidate.get("attitude_mode", "local_horizontal_yaw")),
+        inertial_thrust_unit_j2000=(
+            [float(v) for v in candidate["inertial_thrust_unit_j2000"]]
+            if isinstance(candidate.get("inertial_thrust_unit_j2000"), (list, tuple))
+            and len(candidate["inertial_thrust_unit_j2000"]) == 3
+            else None
+        ),
     )
 
 
@@ -294,6 +301,8 @@ def _final_candidate(
         "longitude_ok": _in_window(cutoff_longitude, _burn_longitude_window(config, burn_index, kind="planning")),
         "r_cutoff": r_cutoff,
         "v_cutoff": v_cutoff,
+        "attitude_mode": str(burn_result.get("attitude_mode", "local_horizontal_yaw")),
+        "inertial_thrust_unit_j2000": burn_result.get("inertial_thrust_unit_j2000"),
     }
 
 

@@ -5,9 +5,13 @@ from typing import Any, Callable
 from .config import (
     MISSION_MODE_AUTO,
     MISSION_MODE_STANDARD_4BURN,
+    MISSION_MODE_STANDARD_NA,
     MISSION_MODE_SUPERSYNC_5BURN,
+    MISSION_MODE_SUPERSYNC_NA1P,
     apply_mission_mode_override,
     apply_user_q_sequence_override,
+    is_standard_mode,
+    is_supersync_mode,
     normalize_mission_mode,
     resolve_mission_mode,
     config_from_orbital_elements,
@@ -58,6 +62,15 @@ from .hpop_verifier import (
     refine_continuous_thrust_in_hpop,
     verify_continuous_thrust_in_hpop,
 )
+from .contingency_replanner import (
+    replan_after_burn_fault,
+    replan_from_mid_mission_state,
+)
+from .monte_carlo import (
+    DEFAULT_MONTE_CARLO_DISPERSIONS,
+    normalize_monte_carlo_dispersions,
+    run_maneuver_monte_carlo,
+)
 
 
 def optimize_continuous_thrust_strategy(
@@ -97,9 +110,13 @@ __all__ = [
     "R_EARTH_KM",
     "MISSION_MODE_AUTO",
     "MISSION_MODE_STANDARD_4BURN",
+    "MISSION_MODE_STANDARD_NA",
     "MISSION_MODE_SUPERSYNC_5BURN",
+    "MISSION_MODE_SUPERSYNC_NA1P",
     "apply_mission_mode_override",
     "apply_user_q_sequence_override",
+    "is_standard_mode",
+    "is_supersync_mode",
     "normalize_mission_mode",
     "resolve_mission_mode",
     "config_from_orbital_elements",
@@ -127,4 +144,9 @@ __all__ = [
     "verify_hpop_kernels",
     "verify_continuous_thrust_in_hpop",
     "refine_continuous_thrust_in_hpop",
+    "replan_after_burn_fault",
+    "replan_from_mid_mission_state",
+    "DEFAULT_MONTE_CARLO_DISPERSIONS",
+    "normalize_monte_carlo_dispersions",
+    "run_maneuver_monte_carlo",
 ]

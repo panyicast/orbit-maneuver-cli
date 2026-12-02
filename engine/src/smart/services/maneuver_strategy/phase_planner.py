@@ -27,7 +27,16 @@ from .config import (
 )
 from .models import DesignManeuverBurn, DesignManeuverResult
 from .propagator import _alpha_from_local_horizontal_vector, _build_checks, _burn_time_for_delta_v, _find_initial_burn_event, _find_next_burn_event, _in_window, _initial_raan_deg, _initial_state_km, _local_horizontal_direction, _orbit_period_min, _rv_to_coe, _solve_dv_for_target_a, _terminal_inclination_trim_delta_v_mps, _uniform_spread, _window_distance, _wrap180
-from .config import MISSION_MODE_STANDARD_4BURN, MISSION_MODE_SUPERSYNC_5BURN, apply_mission_mode_override, resolve_mission_mode
+from .config import (
+    MISSION_MODE_STANDARD_4BURN,
+    MISSION_MODE_SUPERSYNC_5BURN,
+    apply_mission_mode_override,
+    is_standard_mode,
+    is_supersync_mode,
+    resolve_mission_mode,
+    resolve_standard_burn_count,
+    resolve_supersync_burn_count,
+)
 from .standard_pulse_planner import plan_standard_4burn_pulse
 from .supersync_pulse_planner import plan_supersync_5burn_pulse as _plan_v51_hard_constrained
 
@@ -87,31 +96,33 @@ def plan_design_maneuver_strategy(
         warnings.append("用户指定次数小于自动推荐次数，可能导致点火时长超限。")
 
     if bool(config["hard_constraint_planner"]["enabled"]):
-        if resolved_mode == MISSION_MODE_STANDARD_4BURN:
+        if is_standard_mode(resolved_mode):
+            std_n = resolve_standard_burn_count(config, resolved_mode)
             return plan_standard_4burn_pulse(
                 config,
                 orbit_type=orbit_type,
                 dv_total_est=dv_total_est,
                 design_dv=design_dv,
-                recommended_count=4,
-                actual_count=4,
+                recommended_count=std_n,
+                actual_count=std_n,
                 user_count=user_count,
                 warnings=warnings,
                 feasibility_only=feasibility_only,
             )
-        if resolved_mode == MISSION_MODE_SUPERSYNC_5BURN:
+        if is_supersync_mode(resolved_mode):
+            sup_n = resolve_supersync_burn_count(config, resolved_mode, recommended_count=recommended_count)
             res = _plan_v51_hard_constrained(
                 config,
                 orbit_type=orbit_type,
                 dv_total_est=dv_total_est,
                 design_dv=design_dv,
                 recommended_count=recommended_count,
-                actual_count=actual_count,
-                user_count=user_count,
+                actual_count=sup_n,
+                user_count=user_count if user_count > 0 else sup_n,
                 warnings=warnings,
                 feasibility_only=feasibility_only,
             )
-            res.summary.setdefault("mission_mode", MISSION_MODE_SUPERSYNC_5BURN)
+            res.summary["mission_mode"] = resolved_mode
             return res
 
     apsis_pattern = _apsis_pattern(config, orbit_type, actual_count)

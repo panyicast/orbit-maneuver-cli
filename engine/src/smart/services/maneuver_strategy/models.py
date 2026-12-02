@@ -75,6 +75,8 @@ class ContinuousThrustManeuverParameter:
     optimization_mode: str = ""
     post_raan_deg: float = 0.0
     apsis_offset_min: float = 0.0
+    attitude_mode: str = "local_horizontal_yaw"
+    inertial_thrust_unit_j2000: list[float] | None = None
 
 
 @dataclass(frozen=True)
@@ -200,12 +202,20 @@ def continuous_thrust_result_from_payload(payload: dict[str, Any] | None) -> Con
         if isinstance(raw_q_evals, list)
         else []
     )
+    parsed_params: list[ContinuousThrustManeuverParameter] = []
+    for item in parameters_payload:
+        if not isinstance(item, dict):
+            continue
+        d = dict(item)
+        if d.get("inertial_thrust_unit_j2000") is not None:
+            raw_u = d["inertial_thrust_unit_j2000"]
+            if isinstance(raw_u, (list, tuple)) and len(raw_u) == 3:
+                d["inertial_thrust_unit_j2000"] = [float(raw_u[0]), float(raw_u[1]), float(raw_u[2])]
+            else:
+                d["inertial_thrust_unit_j2000"] = None
+        parsed_params.append(ContinuousThrustManeuverParameter(**d))
     return ContinuousThrustOptimizationResult(
-        parameters=[
-            ContinuousThrustManeuverParameter(**dict(item))
-            for item in parameters_payload
-            if isinstance(item, dict)
-        ],
+        parameters=parsed_params,
         total_propellant_kg=float(payload.get("total_propellant_kg", 0.0)),
         objective_delta_g_kg=float(payload.get("objective_delta_g_kg", 0.0)),
         time_step_s=float(payload.get("time_step_s", 0.0)),

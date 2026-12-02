@@ -24,6 +24,7 @@ from .config import (
     _terminal_raan_delta_constraint,
     normalize_design_maneuver_strategy_payload,
 )
+from .initial_state import resolve_initial_state_km
 from .models import DesignManeuverBurn
 
 _log = get_logger(__name__)
@@ -48,19 +49,7 @@ def _cached_t0_and_gmst(t0_epoch_str: str) -> tuple[datetime, float]:
 
 
 def _initial_state_km(config: dict[str, Any]) -> tuple[np.ndarray, np.ndarray]:
-    initial = config["initial"]
-    _t0_dt, theta0 = _cached_t0_and_gmst(str(initial["t0_epoch"]))
-    lon_node = float(initial["lon_node_deg"])
-    raan = math.radians((lon_node + math.degrees(theta0)) % 360.0)
-    return _coe_to_rv(
-        float(initial["a_km"]),
-        float(initial["e"]),
-        math.radians(float(initial["i_deg"])),
-        raan,
-        math.radians(float(initial["argp_deg"])),
-        math.radians(float(initial["mean_anomaly_deg"])),
-        mu=float(config["earth"]["mu_km3_s2"]),
-    )
+    return resolve_initial_state_km(config)
 
 
 def _initial_raan_deg(config: dict[str, Any]) -> float:

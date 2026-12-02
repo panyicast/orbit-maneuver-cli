@@ -13,6 +13,7 @@ from .config import (
     _classify_orbit,
     _first_post_a_control_km,
     apply_mission_mode_override,
+    is_standard_mode,
     normalize_design_maneuver_strategy_payload,
     resolve_mission_mode,
 )
@@ -32,7 +33,7 @@ def find_feasible_q_sequences(
 ) -> list[dict[str, Any]]:
     source_config = copy.deepcopy(apply_mission_mode_override(payload, mission_mode))
     resolved_mode = resolve_mission_mode(source_config, mission_mode=mission_mode)
-    if resolved_mode == MISSION_MODE_STANDARD_4BURN:
+    if is_standard_mode(resolved_mode):
         return find_standard_4burn_feasible_q_sequences(
             source_config,
             include_burns=include_burns,

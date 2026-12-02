@@ -4,12 +4,16 @@ from typing import Any
 
 from .config import (
     MISSION_MODE_STANDARD_4BURN,
+    MISSION_MODE_STANDARD_NA,
     MISSION_MODE_SUPERSYNC_5BURN,
+    MISSION_MODE_SUPERSYNC_NA1P,
     _burn_longitude_window,
     _has_per_burn_longitude_window,
     _linear_range_excess,
     _terminal_raan_constraint,
     _terminal_raan_delta_constraint,
+    is_standard_mode,
+    is_supersync_mode,
     resolve_mission_mode,
 )
 from .models import ContinuousThrustManeuverParameter
@@ -60,13 +64,21 @@ def _infer_eval_mission_mode(
     parameters: list[ContinuousThrustManeuverParameter],
     mission_mode: str | None,
 ) -> str:
-    if mission_mode in (MISSION_MODE_SUPERSYNC_5BURN, MISSION_MODE_STANDARD_4BURN):
+    if mission_mode in (
+        MISSION_MODE_SUPERSYNC_5BURN,
+        MISSION_MODE_SUPERSYNC_NA1P,
+        MISSION_MODE_STANDARD_4BURN,
+        MISSION_MODE_STANDARD_NA,
+    ):
         return str(mission_mode)
-    if len(parameters) == 4:
-        return MISSION_MODE_STANDARD_4BURN
-    if len(parameters) >= 5:
-        return MISSION_MODE_SUPERSYNC_5BURN
-    return resolve_mission_mode(config)
+    resolved = resolve_mission_mode(config)
+    if parameters:
+        last_label = str(parameters[-1].position_label or "")
+        if "修圆" in last_label or "trim" in last_label.lower():
+            return MISSION_MODE_STANDARD_NA if resolved == MISSION_MODE_STANDARD_NA else MISSION_MODE_STANDARD_4BURN
+        if "近地点" in last_label:
+            return MISSION_MODE_SUPERSYNC_5BURN if len(parameters) == 5 else MISSION_MODE_SUPERSYNC_NA1P
+    return resolved
 
 
 def evaluate_continuous_hard_constraints(
@@ -77,10 +89,10 @@ def evaluate_continuous_hard_constraints(
 ) -> dict[str, Any]:
     """Unified hard-constraint evaluator for continuous-thrust solutions.
 
-    Supports both ``supersync_5burn`` (4A+1P) and ``standard_4burn`` (4A).
+    Supports ``supersync_5burn``, ``supersync_na1p``, ``standard_4burn``, ``standard_na``, and ``NA+1Trim``.
     """
     resolved_mode = _infer_eval_mission_mode(config, parameters, mission_mode)
-    if resolved_mode == MISSION_MODE_STANDARD_4BURN:
+    if is_standard_mode(resolved_mode):
         return _evaluate_standard_4burn_hard_constraints(config, parameters)
     return _evaluate_supersync_5burn_hard_constraints(config, parameters)
 
@@ -127,7 +139,7 @@ def _evaluate_supersync_5burn_hard_constraints(
     config: dict[str, Any],
     parameters: list[ContinuousThrustManeuverParameter],
 ) -> dict[str, Any]:
-    if len(parameters) < 5:
+    if len(parameters) < 3:
         return {
             "passed": False,
             "failed_constraints": ["连续推力参数"],
@@ -209,7 +221,7 @@ def _evaluate_standard_4burn_hard_constraints(
     config: dict[str, Any],
     parameters: list[ContinuousThrustManeuverParameter],
 ) -> dict[str, Any]:
-    if len(parameters) != 4:
+    if len(parameters) < 2:
         return {
             "passed": False,
             "failed_constraints": ["连续推力参数"],
@@ -218,32 +230,33 @@ def _evaluate_standard_4burn_hard_constraints(
         }
 
     failed: list[str] = []
-    mv4 = parameters[-1]
+    mv_last = parameters[-1]
+    last_label = f"MV{int(mv_last.maneuver_index)}"
     sync_a_km = float(config["target"]["a_km"])
     target_i_deg = float(config["target"]["i_deg"])
     target_lon_deg = float(config["target"]["lon_degE"])
     tolerance = config["terminal_tolerance"]
 
-    mv4_a_err = abs(mv4.post_a_km - sync_a_km)
+    mv4_a_err = abs(mv_last.post_a_km - sync_a_km)
     mv4_a_excess = max(0.0, mv4_a_err - float(tolerance["a_km"]))
     if mv4_a_excess > 0.0:
-        failed.append("MV4半长轴")
+        failed.append(f"{last_label}半长轴")
 
     e_tol = standard_terminal_e_tolerance(config)
-    mv4_e_excess = max(0.0, float(mv4.post_e) - e_tol)
+    mv4_e_excess = max(0.0, float(mv_last.post_e) - e_tol)
     if mv4_e_excess > 0.0:
-        failed.append("MV4偏心率")
+        failed.append(f"{last_label}偏心率")
 
-    mv4_i_err = abs(mv4.post_i_deg - target_i_deg)
+    mv4_i_err = abs(mv_last.post_i_deg - target_i_deg)
     mv4_i_excess = max(0.0, mv4_i_err - float(tolerance["i_deg"]))
     if mv4_i_excess > 0.0:
-        failed.append("MV4倾角")
+        failed.append(f"{last_label}倾角")
 
     lon_tolerance_deg = continuous_terminal_lon_tolerance_deg(config)
-    mv4_lon_err = abs(_wrap180(mv4.cutoff_longitude_deg_e - target_lon_deg))
+    mv4_lon_err = abs(_wrap180(mv_last.cutoff_longitude_deg_e - target_lon_deg))
     mv4_lon_excess = max(0.0, mv4_lon_err - lon_tolerance_deg)
     if mv4_lon_excess > 0.0:
-        failed.append("MV4熄火经度")
+        failed.append(f"{last_label}熄火经度")
 
     duration_excess, per_burn_lon_excess, raan_excess, raan_delta_excess = _evaluate_common_tail_constraints(
         config,
@@ -280,7 +293,8 @@ def _evaluate_standard_4burn_hard_constraints(
             "per_burn_lon_excess_deg": float(per_burn_lon_excess),
             "raan_excess_deg": float(raan_excess),
             "raan_delta_excess_deg": float(raan_delta_excess),
-            "mv4_e": float(mv4.post_e),
+            "mv4_e": float(mv_last.post_e),
+            "terminal_e": float(mv_last.post_e),
         },
     }
 

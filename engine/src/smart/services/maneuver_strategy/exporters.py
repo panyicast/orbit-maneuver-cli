@@ -10,6 +10,12 @@ from xml.etree import ElementTree as ET
 import numpy as np
 
 from smart.services.earth_orientation import format_utc, utc_now_iso_z
+from smart.services.thrust_direction import (
+    ATTITUDE_MODE_INERTIAL_FIXED,
+    ATTITUDE_MODE_VNC_FIXED,
+    normalize_attitude_mode,
+    resolve_burn_attitude_mode,
+)
 from .constants import CONTINUOUS_THRUST_ORBIT_HISTORY_COLUMNS, _REL_NS, _XLSX_NS, _XLSX_REL_NS
 from .config import normalize_design_maneuver_strategy_payload
 from .low_thrust import _propagate_continuous_parameter_to_cutoff, _spherical_latitude_altitude
@@ -77,23 +83,43 @@ def continuous_thrust_result_to_maneuver_strategy_payload(
         )
         total_burn_s = max(0.0, (float(parameter.cutoff_min) - float(parameter.burn_start_min)) * 60.0)
         settle_duration_s = max(0.0, min(float(parameter.settle_duration_min) * 60.0, total_burn_s))
-        maneuvers.append(
-            {
-                "maneuver_index": idx,
-                "Tn_start_min": float(parameter.burn_start_min),
-                "burn_duration_min": total_burn_s / 60.0,
-                "control_fuel_%": float(engine["attitude_control_efficiency"]) * 100.0,
-                "settle_duration_s": settle_duration_s,
-                "direction_mode": "local_horizontal_yaw",
-                "yaw_angle_deg": float(parameter.yaw_angle_deg),
-                "delta_deg": delta_deg,
-                "dv_direction": dv_direction,
-                "orbit_control_thrust_n": float(engine["F_main_N"]),
-                "orbit_control_isp_s": float(engine["Isp_main_s"]),
-                "settle_thrust_n": float(engine["F_set_N"]),
-                "settle_isp_s": float(engine["Isp_set_s"]),
-            }
+        att_mode = normalize_attitude_mode(
+            getattr(parameter, "attitude_mode", None) or resolve_burn_attitude_mode(normalized_config, idx)
         )
+        m_entry: dict[str, Any] = {
+            "maneuver_index": idx,
+            "Tn_start_min": float(parameter.burn_start_min),
+            "burn_duration_min": total_burn_s / 60.0,
+            "control_fuel_%": float(engine["attitude_control_efficiency"]) * 100.0,
+            "settle_duration_s": settle_duration_s,
+            "direction_mode": att_mode,
+            "yaw_angle_deg": float(parameter.yaw_angle_deg),
+            "delta_deg": delta_deg,
+            "dv_direction": dv_direction,
+            "orbit_control_thrust_n": float(engine["F_main_N"]),
+            "orbit_control_isp_s": float(engine["Isp_main_s"]),
+            "settle_thrust_n": float(engine["F_set_N"]),
+            "settle_isp_s": float(engine["Isp_set_s"]),
+        }
+        if att_mode == ATTITUDE_MODE_INERTIAL_FIXED:
+            u_in = getattr(parameter, "inertial_thrust_unit_j2000", None)
+            if isinstance(u_in, (list, tuple)) and len(u_in) == 3:
+                u_arr = np.asarray(u_in, dtype=float)
+            else:
+                r_ref = (
+                    np.asarray(burn_states[idx]["r_mid"], dtype=float)
+                    if has_cached_states and "r_mid" in burn_states[idx]
+                    else r_start
+                )
+                u_arr = _local_horizontal_direction(r_ref, float(parameter.yaw_angle_deg))
+            u_norm = float(np.linalg.norm(u_arr))
+            if u_norm > 1.0e-12:
+                u_arr = u_arr / u_norm
+            m_entry["inertial_thrust_unit_j2000"] = [float(u_arr[0]), float(u_arr[1]), float(u_arr[2])]
+        elif att_mode == ATTITUDE_MODE_VNC_FIXED:
+            yaw_rad = math.radians(float(parameter.yaw_angle_deg))
+            m_entry["vnc_thrust_unit"] = [math.cos(yaw_rad), -math.sin(yaw_rad), 0.0]
+        maneuvers.append(m_entry)
 
         if has_cached_states:
             bs = burn_states[idx]

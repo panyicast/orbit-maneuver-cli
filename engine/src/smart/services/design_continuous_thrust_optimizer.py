@@ -14,6 +14,7 @@ from typing import Any, Callable
 from smart.services.maneuver_strategy.config import (
     MISSION_MODE_STANDARD_4BURN,
     apply_mission_mode_override,
+    is_standard_mode,
     normalize_design_maneuver_strategy_payload,
     resolve_mission_mode,
 )
@@ -58,7 +59,7 @@ def optimize_continuous_thrust_chain_parameters(
     mission_mode: str | None = None,
 ) -> ContinuousThrustOptimizationResult:
     resolved_mode = resolve_mission_mode(result.config, mission_mode=mission_mode)
-    if resolved_mode == MISSION_MODE_STANDARD_4BURN or len(result.burns) == 4:
+    if is_standard_mode(resolved_mode):
         return optimize_standard_4burn_continuous_chain(
             result,
             include_orbit_history=include_orbit_history,
@@ -90,7 +91,7 @@ def optimize_continuous_thrust_strategy(
     )
     cfg = apply_mission_mode_override(base_cfg, mission_mode)
     resolved_mode = resolve_mission_mode(cfg, mission_mode=mission_mode)
-    if resolved_mode == MISSION_MODE_STANDARD_4BURN:
+    if is_standard_mode(resolved_mode):
         return optimize_standard_4burn_continuous_strategy(
             cfg,
             q_sequence=q_sequence,

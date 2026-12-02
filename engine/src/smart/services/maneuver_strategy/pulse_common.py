@@ -43,7 +43,31 @@ def _v51_q_aa_candidates(config: dict[str, Any], front_count: int) -> list[tuple
         return [tuple()]
     q_limit = max(1, int(config["apsis"]["q_AA_default"]))
     values = tuple(range(1, q_limit + 1))
-    return [tuple(int(item) for item in candidate) for candidate in product(values, repeat=front_count)]
+    total_combos = len(values) ** front_count
+    if total_combos <= 48:
+        return [tuple(int(item) for item in candidate) for candidate in product(values, repeat=front_count)]
+    # Cap combinatorial growth for N >= 6 (front_count >= 4): prioritize balanced & non-increasing q sequences
+    selected: list[tuple[int, ...]] = []
+    seen: set[tuple[int, ...]] = set()
+    for base in range(min(q_limit, 3), 0, -1):
+        cand = tuple([base] * front_count)
+        if cand not in seen:
+            seen.add(cand)
+            selected.append(cand)
+    # Non-increasing sequences + single-step variations around 2 and 1
+    for candidate in product(values, repeat=front_count):
+        if all(candidate[i] >= candidate[i + 1] for i in range(front_count - 1)):
+            if candidate not in seen:
+                seen.add(candidate)
+                selected.append(candidate)
+    # Also include low-order variations (1s and 2s)
+    for candidate in product(values[: min(2, len(values))], repeat=front_count):
+        if candidate not in seen:
+            seen.add(candidate)
+            selected.append(candidate)
+        if len(selected) >= 36:
+            break
+    return selected[:36]
 
 
 def _v51_validate_fixed_rp(config: dict[str, Any], fixed_rp: dict[int, float], front_count: int) -> None:
@@ -129,6 +153,49 @@ def _v51_template_points(
     if front_count == 3:
         for fractions in ((0.08, 0.22, 0.48), (0.105, 0.229, 0.491), (0.16, 0.33, 0.58)):
             templates.append([rp0 + (target_rp - rp0) * fraction for fraction in fractions])
+    else:
+        # Piecewise-anchor equal-burn-duration (vis-viva) rp schedule respecting fixed_rp anchors
+        mu = float(config["earth"]["mu_km3_s2"])
+        ra0 = float(config["initial"]["a_km"]) * (1.0 + float(config["initial"]["e"]))
+        ra_eff = max(ra0, target_rp + 1.0)
+
+        def _v_at_rp(rp_val: float) -> float:
+            return math.sqrt(max(1.0e-9, mu * (2.0 / ra_eff - 2.0 / (ra_eff + rp_val))))
+
+        n_ap = front_count + 1
+        anchors: list[tuple[int, float]] = [(0, rp0)]
+        for k_fix in sorted(fixed_rp):
+            if 1 <= k_fix <= front_count:
+                anchors.append((k_fix, float(fixed_rp[k_fix])))
+        anchors.append((n_ap, target_rp))
+
+        for exp_w in (1.15, 1.0, 1.3):
+            rp_eq = [0.0] * front_count
+            valid_eq = True
+            for seg_i in range(len(anchors) - 1):
+                i_lo, rp_lo = anchors[seg_i]
+                i_hi, rp_hi = anchors[seg_i + 1]
+                if 1 <= i_lo <= front_count:
+                    rp_eq[i_lo - 1] = rp_lo
+                v_lo = _v_at_rp(rp_lo)
+                v_hi = _v_at_rp(rp_hi)
+                span_steps = max(1, i_hi - i_lo)
+                for step_k in range(1, span_steps):
+                    idx_burn = i_lo + step_k
+                    if not (1 <= idx_burn <= front_count):
+                        continue
+                    frac_v = (step_k / float(span_steps)) ** exp_w
+                    vk = v_lo + frac_v * (v_hi - v_lo)
+                    denom = 2.0 / ra_eff - (vk * vk) / mu
+                    if denom <= 1.0e-12:
+                        valid_eq = False
+                        break
+                    rpk = 2.0 / denom - ra_eff
+                    rp_eq[idx_burn - 1] = max(rp_lo + 100.0, min(rp_hi - 100.0, rpk))
+                if not valid_eq:
+                    break
+            if valid_eq and all(v > 0.0 for v in rp_eq):
+                templates.append(rp_eq)
     for power in (0.85, 1.0, 1.35, 1.5, 2.0):
         templates.append([rp0 + (target_rp - rp0) * ((j + 1) / max(front_count + 1, 1)) ** power for j in range(front_count)])
     starts: list[np.ndarray] = []
@@ -575,7 +642,9 @@ def _v51_use_template_only_fast_path(
     variable_indices: list[int],
 ) -> bool:
     del fixed_rp
-    return front_count == 3 and len(variable_indices) >= 2
+    if front_count == 3:
+        return len(variable_indices) >= 2
+    return front_count >= 1 and len(variable_indices) >= 1
 
 
 def _v51_unique_record_summaries(config: dict[str, Any], records: list[dict[str, Any]]) -> list[dict[str, Any]]:

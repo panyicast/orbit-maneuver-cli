@@ -32,6 +32,18 @@ class StkEphemerisMetadata:
     scenario_epoch_utc: str
     sample_count: int
     output_path: Path
+    coordinate_system: str = "Fixed"
+
+
+def normalize_ephemeris_coordinate_system(value: Any) -> str:
+    raw = str(value or "Fixed").strip().lower()
+    if raw in ("", "fixed", "ecef", "itrf93", "itrf", "iau_earth"):
+        return "Fixed"
+    if raw in ("j2000", "icrf", "eci", "inertial", "eme2000"):
+        return "J2000"
+    raise ValueError(
+        f"Unsupported STK ephemeris coordinate_system: {value!r} (supported: 'Fixed', 'J2000')."
+    )
 
 
 def load_orbit_history_rows(path: str | Path) -> list[dict[str, float | str]]:
@@ -62,10 +74,12 @@ def write_stk_ephemeris(
     output_path: str | Path,
     *,
     scenario_epoch_utc: str | None = None,
+    coordinate_system: str = "Fixed",
 ) -> StkEphemerisMetadata:
     if not rows:
         raise ValueError("STK ephemeris export requires at least one trajectory sample.")
 
+    coord_sys = normalize_ephemeris_coordinate_system(coordinate_system)
     target_path = Path(output_path).expanduser().resolve()
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -73,7 +87,7 @@ def write_stk_ephemeris(
     epoch_utc = scenario_epoch_utc or derive_scenario_epoch_utc(normalized_rows)
     scenario_epoch = _parse_utc(epoch_utc)
     scenario_epoch_text = _format_stk_epoch(scenario_epoch)
-    spice_manager = build_spice_manager_for_earth_orientation()
+    spice_manager = build_spice_manager_for_earth_orientation() if coord_sys == "Fixed" else None
 
     lines = [
         "stk.v.11.0",
@@ -85,28 +99,44 @@ def write_stk_ephemeris(
         "InterpolationMethod     Lagrange",
         "InterpolationOrder      5",
         "CentralBody             Earth",
-        "CoordinateSystem        Fixed",
+        f"CoordinateSystem        {coord_sys}",
         "DistanceUnit            Meters",
         "",
         "EphemerisTimePosVel",
         "",
     ]
 
-    fixed_points = _fixed_ephemeris_points(normalized_rows, scenario_epoch, spice_manager)
-    for row, (position_ecef_m, velocity_ecef_m_s) in zip(normalized_rows, fixed_points):
-        lines.append(
-            " ".join(
-                [
-                    f"{row['elapsed_time_s']:.14e}",
-                    f"{position_ecef_m[0]:.14e}",
-                    f"{position_ecef_m[1]:.14e}",
-                    f"{position_ecef_m[2]:.14e}",
-                    f"{velocity_ecef_m_s[0]:.14e}",
-                    f"{velocity_ecef_m_s[1]:.14e}",
-                    f"{velocity_ecef_m_s[2]:.14e}",
-                ]
+    if coord_sys == "J2000":
+        for row in normalized_rows:
+            lines.append(
+                " ".join(
+                    [
+                        f"{row['elapsed_time_s']:.14e}",
+                        f"{row['position_x_m']:.14e}",
+                        f"{row['position_y_m']:.14e}",
+                        f"{row['position_z_m']:.14e}",
+                        f"{row['velocity_x_m_s']:.14e}",
+                        f"{row['velocity_y_m_s']:.14e}",
+                        f"{row['velocity_z_m_s']:.14e}",
+                    ]
+                )
             )
-        )
+    else:
+        fixed_points = _fixed_ephemeris_points(normalized_rows, scenario_epoch, spice_manager)
+        for row, (position_ecef_m, velocity_ecef_m_s) in zip(normalized_rows, fixed_points):
+            lines.append(
+                " ".join(
+                    [
+                        f"{row['elapsed_time_s']:.14e}",
+                        f"{position_ecef_m[0]:.14e}",
+                        f"{position_ecef_m[1]:.14e}",
+                        f"{position_ecef_m[2]:.14e}",
+                        f"{velocity_ecef_m_s[0]:.14e}",
+                        f"{velocity_ecef_m_s[1]:.14e}",
+                        f"{velocity_ecef_m_s[2]:.14e}",
+                    ]
+                )
+            )
 
     lines.extend(["", "END Ephemeris", ""])
     target_path.write_text("\n".join(lines), encoding="utf-8")
@@ -114,6 +144,7 @@ def write_stk_ephemeris(
         scenario_epoch_utc=_format_utc(scenario_epoch),
         sample_count=len(normalized_rows),
         output_path=target_path,
+        coordinate_system=coord_sys,
     )
 
 

@@ -111,20 +111,21 @@ def ecef_state_from_eci(
     manager = manager if manager is not None else _build_spice_manager()
 
     if manager is not None:
-        try:
-            position, velocity = manager.transform_state(
-                position_eci_m,
-                velocity_eci_m_s,
-                from_frame="J2000",
-                to_frame="ITRF93",
-                utc=format_utc(epoch),
-            )
-            return (
-                np.asarray(position, dtype=np.float64),
-                np.asarray(velocity, dtype=np.float64),
-            )
-        except Exception as exc:
-            _log.debug("SPICE J2000->ITRF93 transform unavailable, falling back to GMST rotation: %s", exc)
+        for target_frame in ("ITRF93", "IAU_EARTH"):
+            try:
+                position, velocity = manager.transform_state(
+                    position_eci_m,
+                    velocity_eci_m_s,
+                    from_frame="J2000",
+                    to_frame=target_frame,
+                    utc=format_utc(epoch),
+                )
+                return (
+                    np.asarray(position, dtype=np.float64),
+                    np.asarray(velocity, dtype=np.float64),
+                )
+            except Exception as exc:
+                _log.debug("SPICE J2000->%s transform unavailable: %s", target_frame, exc)
 
     theta = greenwich_angle_at_utc(epoch)
     cos_theta = math.cos(theta)
@@ -182,16 +183,17 @@ def geodetic_point_from_ecef(position_ecef_m: np.ndarray) -> GeodeticPoint:
 
 def _greenwich_angle_at(epoch_utc: datetime, *, manager: SpiceKernelManager | None) -> float:
     if manager is not None:
-        try:
-            position = manager.transform_position(
-                [1.0, 0.0, 0.0],
-                from_frame="ITRF93",
-                to_frame="J2000",
-                utc=format_utc(epoch_utc),
-            )
-            return math.atan2(float(position[1]), float(position[0]))
-        except Exception as exc:
-            _log.debug("SPICE ITRF93->J2000 position transform failed, falling back to GMST: %s", exc)
+        for src_frame in ("ITRF93", "IAU_EARTH"):
+            try:
+                position = manager.transform_position(
+                    [1.0, 0.0, 0.0],
+                    from_frame=src_frame,
+                    to_frame="J2000",
+                    utc=format_utc(epoch_utc),
+                )
+                return math.atan2(float(position[1]), float(position[0]))
+            except Exception as exc:
+                _log.debug("SPICE %s->J2000 position transform failed: %s", src_frame, exc)
     return _greenwich_angle_gmst(epoch_utc)
 
 

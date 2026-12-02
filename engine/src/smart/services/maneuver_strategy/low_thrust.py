@@ -11,12 +11,61 @@ except Exception:  # pragma: no cover - optional runtime fallback
     scipy_ode = None
 
 from smart.logging import get_logger
+from smart.services.thrust_direction import (
+    ATTITUDE_MODE_INERTIAL_FIXED,
+    ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW,
+    ATTITUDE_MODE_VNC_FIXED,
+    INERTIAL_ANCHOR_IGNITION,
+    local_horizontal_dir_tuple,
+    local_horizontal_yaw_direction,
+    normalize_attitude_mode,
+    resolve_burn_attitude_mode,
+    resolve_inertial_anchor,
+    vnc_dir_tuple,
+)
 from .constants import G0_M_S2
 from .config import _burn_longitude_window
 from .models import ContinuousThrustManeuverParameter, DesignManeuverBurn
 from .propagator import _burn_time_for_delta_v, _cached_t0_and_gmst, _in_window, _initial_state_km, _local_horizontal_direction, _longitude_deg, _make_j2_rhs_list, _propagate_state_to_elapsed, _require_j2_enabled, _rv_to_coe, _vis_viva_period_s, _wrap180
 
 _log = get_logger(__name__)
+
+def _resolve_param_attitude(
+    config: dict[str, Any],
+    parameter: ContinuousThrustManeuverParameter,
+    r_start_km: np.ndarray,
+    v_start_km_s: np.ndarray,
+) -> tuple[str, tuple[float, float, float] | None]:
+    att_mode = normalize_attitude_mode(
+        getattr(parameter, "attitude_mode", None) or resolve_burn_attitude_mode(config, int(parameter.maneuver_index))
+    )
+    if att_mode != ATTITUDE_MODE_INERTIAL_FIXED:
+        return att_mode, None
+    raw_u = getattr(parameter, "inertial_thrust_unit_j2000", None)
+    if isinstance(raw_u, (list, tuple)) and len(raw_u) == 3:
+        ux, uy, uz = float(raw_u[0]), float(raw_u[1]), float(raw_u[2])
+        un = math.sqrt(ux * ux + uy * uy + uz * uz)
+        if un > 1.0e-12:
+            return att_mode, (ux / un, uy / un, uz / un)
+    # Fallback: estimate from anchor position
+    anchor = resolve_inertial_anchor(config)
+    if anchor == INERTIAL_ANCHOR_IGNITION:
+        r_ref = r_start_km
+    else:
+        burn_start_s = float(parameter.burn_start_min) * 60.0
+        settle_s = max(0.0, float(parameter.settle_duration_min) * 60.0)
+        cutoff_s = float(parameter.cutoff_min) * 60.0
+        mid_s = 0.5 * (burn_start_s + settle_s + cutoff_s)
+        if mid_s > burn_start_s + 1.0e-6:
+            r_ref, _ = _propagate_state_to_elapsed(config, r_start_km, v_start_km_s, burn_start_s, mid_s)
+        else:
+            r_ref = r_start_km
+    u = local_horizontal_yaw_direction(r_ref, float(parameter.yaw_angle_deg))
+    un = float(np.linalg.norm(u))
+    if un > 1.0e-12:
+        return att_mode, (float(u[0]) / un, float(u[1]) / un, float(u[2]) / un)
+    return att_mode, (1.0, 0.0, 0.0)
+
 
 def _propagate_continuous_parameter_to_cutoff(
     config: dict[str, Any],
@@ -33,6 +82,7 @@ def _propagate_continuous_parameter_to_cutoff(
     yaw_rad = math.radians(float(parameter.yaw_angle_deg))
     yaw_cos = math.cos(yaw_rad)
     yaw_sin = math.sin(yaw_rad)
+    att_mode, fixed_dir = _resolve_param_attitude(config, parameter, r_start_km, v_start_km_s)
 
     state = (
         float(r_start_km[0]),
@@ -66,7 +116,10 @@ def _propagate_continuous_parameter_to_cutoff(
         mdot = -float(thrust_n) / (max(1.0, float(isp_s)) * G0_M_S2) if thrust_n > 0.0 else 0.0
         while current_s < phase_end_s - 1.0e-12:
             step_s = min(step_limit_s, phase_end_s - current_s)
-            state = _rk4_low_thrust_scalar_step(state, step_s, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2)
+            state = _rk4_low_thrust_scalar_step(
+                state, step_s, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+                attitude_mode=att_mode, fixed_dir=fixed_dir,
+            )
             current_s += step_s
     return np.asarray(state[:3], dtype=float), np.asarray(state[3:6], dtype=float), float(state[6])
 
@@ -95,7 +148,9 @@ def _build_continuous_orbit_history_and_burn_states(
     main_thrust_n = max(0.0, float(engine["F_main_N"]))
     main_isp_s = max(1.0, float(engine["Isp_main_s"]) / (1.0 + float(engine["attitude_control_efficiency"])))
 
-    raw_samples: list[tuple[float, float, float, float, float, float, float, float, str, bool, float | None]] = []
+    raw_samples: list[
+        tuple[float, float, float, float, float, float, float, float, str, bool, float | None, str, tuple[float, float, float] | None]
+    ] = []
 
     def push_sample(
         t_s: float,
@@ -109,12 +164,14 @@ def _build_continuous_orbit_history_and_burn_states(
         phase: str,
         is_event: bool,
         yaw_opt: float | None,
+        att_mode_opt: str = ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW,
+        fixed_dir_opt: tuple[float, float, float] | None = None,
     ) -> None:
         if raw_samples and abs(raw_samples[-1][0] - t_s) <= 1.0e-6:
             if is_event or not raw_samples[-1][9]:
-                raw_samples[-1] = (t_s, rx, ry, rz, vx, vy, vz, mk, phase, is_event, yaw_opt)
+                raw_samples[-1] = (t_s, rx, ry, rz, vx, vy, vz, mk, phase, is_event, yaw_opt, att_mode_opt, fixed_dir_opt)
             return
-        raw_samples.append((t_s, rx, ry, rz, vx, vy, vz, mk, phase, is_event, yaw_opt))
+        raw_samples.append((t_s, rx, ry, rz, vx, vy, vz, mk, phase, is_event, yaw_opt, att_mode_opt, fixed_dir_opt))
 
     r_cur, v_cur = _initial_state_km(config)
     t_cur = 0.0
@@ -173,6 +230,7 @@ def _build_continuous_orbit_history_and_burn_states(
         r_start_list = [float(r_cur[0]), float(r_cur[1]), float(r_cur[2])]
         v_start_list = [float(v_cur[0]), float(v_cur[1]), float(v_cur[2])]
         mass_start = float(m_cur)
+        att_mode, fixed_dir = _resolve_param_attitude(config, param, r_cur, v_cur)
 
         settle_s = max(0.0, float(param.settle_duration_min) * 60.0) if (use_settling and include_settling) else max(0.0, float(param.settle_duration_min) * 60.0)
         settle_s = min(settle_s, max(0.0, cutoff_s - burn_start_s))
@@ -194,6 +252,8 @@ def _build_continuous_orbit_history_and_burn_states(
             "settle" if settle_s > 0.0 else "orbit_control",
             True,
             yaw_deg,
+            att_mode,
+            fixed_dir,
         )
         if abs(mid_s - t_cur) <= 1.0e-9:
             mid_state = st
@@ -214,11 +274,21 @@ def _build_continuous_orbit_history_and_burn_states(
                 step_s = min(final_step_s, phase_end_s - t_cur)
                 prev_st = st
                 prev_t = t_cur
-                st = _rk4_low_thrust_scalar_step(st, step_s, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2)
+                st = _rk4_low_thrust_scalar_step(
+                    st, step_s, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+                    attitude_mode=att_mode, fixed_dir=fixed_dir,
+                )
                 t_cur += step_s
                 if mid_state is None and prev_t <= mid_s <= t_cur + 1.0e-9:
                     dt_mid = max(0.0, min(step_s, mid_s - prev_t))
-                    mid_state = _rk4_low_thrust_scalar_step(prev_st, dt_mid, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2) if dt_mid > 1.0e-9 else prev_st
+                    mid_state = (
+                        _rk4_low_thrust_scalar_step(
+                            prev_st, dt_mid, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+                            attitude_mode=att_mode, fixed_dir=fixed_dir,
+                        )
+                        if dt_mid > 1.0e-9
+                        else prev_st
+                    )
                 while next_s < cutoff_s - 1.0e-6 and next_s <= t_cur + 1.0e-9:
                     alpha = 0.0 if step_s <= 0.0 else max(0.0, min(1.0, (next_s - prev_t) / step_s))
                     push_sample(
@@ -233,12 +303,14 @@ def _build_continuous_orbit_history_and_burn_states(
                         phase_name,
                         False,
                         yaw_deg,
+                        att_mode,
+                        fixed_dir,
                     )
                     next_s += sample_interval_s
 
         if mid_state is None:
             mid_state = st
-        push_sample(t_cur, st[0], st[1], st[2], st[3], st[4], st[5], st[6], last_phase, True, yaw_deg)
+        push_sample(t_cur, st[0], st[1], st[2], st[3], st[4], st[5], st[6], last_phase, True, yaw_deg, att_mode, fixed_dir)
         burn_states[idx] = {
             "r_start": r_start_list,
             "v_start": v_start_list,
@@ -266,7 +338,7 @@ def _build_continuous_orbit_history_and_burn_states(
     nan_val = float("nan")
     rows: list[dict[str, Any]] = []
 
-    for t_s, rx, ry, rz, vx, vy, vz, mk, phase, is_event, yaw_opt in raw_samples:
+    for t_s, rx, ry, rz, vx, vy, vz, mk, phase, is_event, yaw_opt, att_mode_opt, fixed_dir_opt in raw_samples:
         radius = sqrt(rx * rx + ry * ry + rz * rz)
         speed_sq = vx * vx + vy * vy + vz * vz
         hx = ry * vz - rz * vy
@@ -325,23 +397,28 @@ def _build_continuous_orbit_history_and_burn_states(
             yr = math.radians(yaw_opt)
             yc = cos(yr)
             ys = sin(yr)
-            xy_n = hypot(rx, ry)
-            if xy_n <= 1.0e-12:
-                ex_d, ey_d = 0.0, 1.0
+            if fixed_dir_opt is not None:
+                dx, dy, dz = fixed_dir_opt
+            elif att_mode_opt == ATTITUDE_MODE_VNC_FIXED:
+                dx, dy, dz = vnc_dir_tuple(rx, ry, rz, vx, vy, vz, yc, ys)
             else:
-                ex_d, ey_d = -ry / xy_n, rx / xy_n
-            ir2 = 1.0 / max(1.0e-24, radius * radius)
-            dn_x = -rz * rx * ir2
-            dn_y = -rz * ry * ir2
-            dn_z = 1.0 - rz * rz * ir2
-            dnn = sqrt(dn_x * dn_x + dn_y * dn_y + dn_z * dn_z)
-            if dnn <= 1.0e-12:
-                dn_x, dn_y, dn_z = -ey_d, ex_d, 0.0
-                dnn = sqrt(dn_x * dn_x + dn_y * dn_y)
-            idnn = 1.0 / dnn
-            dx = yc * ex_d - ys * dn_x * idnn
-            dy = yc * ey_d - ys * dn_y * idnn
-            dz = -ys * dn_z * idnn
+                xy_n = hypot(rx, ry)
+                if xy_n <= 1.0e-12:
+                    ex_d, ey_d = 0.0, 1.0
+                else:
+                    ex_d, ey_d = -ry / xy_n, rx / xy_n
+                ir2 = 1.0 / max(1.0e-24, radius * radius)
+                dn_x = -rz * rx * ir2
+                dn_y = -rz * ry * ir2
+                dn_z = 1.0 - rz * rz * ir2
+                dnn = sqrt(dn_x * dn_x + dn_y * dn_y + dn_z * dn_z)
+                if dnn <= 1.0e-12:
+                    dn_x, dn_y, dn_z = -ey_d, ex_d, 0.0
+                    dnn = sqrt(dn_x * dn_x + dn_y * dn_y)
+                idnn = 1.0 / dnn
+                dx = yc * ex_d - ys * dn_x * idnn
+                dy = yc * ey_d - ys * dn_y * idnn
+                dz = -ys * dn_z * idnn
             dx_e = cth * dx + sth * dy
             dy_e = -sth * dx + cth * dy
             dn = sqrt(dx_e * dx_e + dy_e * dy_e + dz * dz)
@@ -413,6 +490,7 @@ def _evaluate_first_continuous_thrust_candidate(
         target_control_value_km,
         yaw_angle_deg,
         integration_step_s=integration_step_s,
+        burn_index=int(burn.index),
     )
     if burn_result is None:
         return None
@@ -471,6 +549,8 @@ def _evaluate_first_continuous_thrust_candidate(
         "pulse_time_offset_s": abs(float(burn_start_s) - float(burn.elapsed_min) * 60.0),
         "pulse_yaw_offset_deg": abs(float(yaw_angle_deg) - float(burn.alpha_deg)),
         "objective_formula": objective_formula,
+        "attitude_mode": str(burn_result.get("attitude_mode", ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW)),
+        "inertial_thrust_unit_j2000": burn_result.get("inertial_thrust_unit_j2000"),
     }
 
 
@@ -560,6 +640,10 @@ def _low_thrust_deriv_scalar(
     mdot: float,
     mu: float,
     j2_mu_re2: float,
+    attitude_mode: str = ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW,
+    fixed_dir: tuple[float, float, float] | None = None,
+    pitch_cos: float = 1.0,
+    pitch_sin: float = 0.0,
 ) -> tuple[float, float, float, float, float, float, float]:
     mk = 1.0 if mass_kg < 1.0 else mass_kg
     r2 = rx * rx + ry * ry + rz * rz
@@ -575,24 +659,40 @@ def _low_thrust_deriv_scalar(
     accel_y = jxy * ry
     accel_z = (inv_r3 + jf * (-4.5 + 7.5 * zr2)) * rz
     if thrust_n > 0.0:
-        xy_norm = math.hypot(rx, ry)
-        if xy_norm <= 1.0e-12:
-            east_x, east_y = 0.0, 1.0
-        else:
-            inv_xy = 1.0 / xy_norm
-            east_x, east_y = -ry * inv_xy, rx * inv_xy
-        north_x = -rz * rx * inv_r2
-        north_y = -rz * ry * inv_r2
-        north_z = 1.0 - zr2
-        north_norm = math.sqrt(north_x * north_x + north_y * north_y + north_z * north_z)
-        if north_norm <= 1.0e-12:
-            north_x, north_y, north_z = -east_y, east_x, 0.0
-            north_norm = math.sqrt(north_x * north_x + north_y * north_y)
-        inv_nn = 1.0 / north_norm
         ta = thrust_n / (mk * 1000.0)
-        accel_x += ta * (yaw_cos * east_x - yaw_sin * north_x * inv_nn)
-        accel_y += ta * (yaw_cos * east_y - yaw_sin * north_y * inv_nn)
-        accel_z += ta * (-yaw_sin * north_z * inv_nn)
+        if fixed_dir is not None:
+            accel_x += ta * fixed_dir[0]
+            accel_y += ta * fixed_dir[1]
+            accel_z += ta * fixed_dir[2]
+        elif attitude_mode == ATTITUDE_MODE_VNC_FIXED:
+            ux, uy, uz = vnc_dir_tuple(rx, ry, rz, vx, vy, vz, yaw_cos, yaw_sin, pitch_cos, pitch_sin)
+            accel_x += ta * ux
+            accel_y += ta * uy
+            accel_z += ta * uz
+        else:
+            if pitch_sin != 0.0:
+                ux, uy, uz = local_horizontal_dir_tuple(rx, ry, rz, yaw_cos, yaw_sin, pitch_cos, pitch_sin)
+                accel_x += ta * ux
+                accel_y += ta * uy
+                accel_z += ta * uz
+            else:
+                xy_norm = math.hypot(rx, ry)
+                if xy_norm <= 1.0e-12:
+                    east_x, east_y = 0.0, 1.0
+                else:
+                    inv_xy = 1.0 / xy_norm
+                    east_x, east_y = -ry * inv_xy, rx * inv_xy
+                north_x = -rz * rx * inv_r2
+                north_y = -rz * ry * inv_r2
+                north_z = 1.0 - zr2
+                north_norm = math.sqrt(north_x * north_x + north_y * north_y + north_z * north_z)
+                if north_norm <= 1.0e-12:
+                    north_x, north_y, north_z = -east_y, east_x, 0.0
+                    north_norm = math.sqrt(north_x * north_x + north_y * north_y)
+                inv_nn = 1.0 / north_norm
+                accel_x += ta * (yaw_cos * east_x - yaw_sin * north_x * inv_nn)
+                accel_y += ta * (yaw_cos * east_y - yaw_sin * north_y * inv_nn)
+                accel_z += ta * (-yaw_sin * north_z * inv_nn)
     return vx, vy, vz, accel_x, accel_y, accel_z, mdot
 
 
@@ -605,27 +705,37 @@ def _rk4_low_thrust_scalar_step(
     mdot: float,
     mu: float,
     j2_mu_re2: float,
+    attitude_mode: str = ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW,
+    fixed_dir: tuple[float, float, float] | None = None,
+    pitch_cos: float = 1.0,
+    pitch_sin: float = 0.0,
 ) -> tuple[float, float, float, float, float, float, float]:
     rx, ry, rz, vx, vy, vz, mk = state
-    k1 = _low_thrust_deriv_scalar(rx, ry, rz, vx, vy, vz, mk, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2)
+    k1 = _low_thrust_deriv_scalar(
+        rx, ry, rz, vx, vy, vz, mk, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+        attitude_mode, fixed_dir, pitch_cos, pitch_sin,
+    )
     h2 = 0.5 * step_s
     k2 = _low_thrust_deriv_scalar(
         rx + h2 * k1[0], ry + h2 * k1[1], rz + h2 * k1[2],
         vx + h2 * k1[3], vy + h2 * k1[4], vz + h2 * k1[5],
         max(1.0, mk + h2 * k1[6]),
         yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+        attitude_mode, fixed_dir, pitch_cos, pitch_sin,
     )
     k3 = _low_thrust_deriv_scalar(
         rx + h2 * k2[0], ry + h2 * k2[1], rz + h2 * k2[2],
         vx + h2 * k2[3], vy + h2 * k2[4], vz + h2 * k2[5],
         max(1.0, mk + h2 * k2[6]),
         yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+        attitude_mode, fixed_dir, pitch_cos, pitch_sin,
     )
     k4 = _low_thrust_deriv_scalar(
         rx + step_s * k3[0], ry + step_s * k3[1], rz + step_s * k3[2],
         vx + step_s * k3[3], vy + step_s * k3[4], vz + step_s * k3[5],
         max(1.0, mk + step_s * k3[6]),
         yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+        attitude_mode, fixed_dir, pitch_cos, pitch_sin,
     )
     h6 = step_s / 6.0
     next_mass = mk + h6 * (k1[6] + 2.0 * (k2[6] + k3[6]) + k4[6])
@@ -655,6 +765,8 @@ def _refine_low_thrust_metric_crossing_scalar(
     target_metric: str,
     target_value_km: float,
     target_sign: float,
+    attitude_mode: str = ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW,
+    fixed_dir: tuple[float, float, float] | None = None,
 ) -> tuple[tuple[float, ...], float]:
     lo = 0.0
     hi = float(step_s)
@@ -663,7 +775,10 @@ def _refine_low_thrust_metric_crossing_scalar(
     best_state = prev_state
     best_time_s = float(time_before_s)
     if fhi >= 0.0:
-        best_state = _rk4_low_thrust_scalar_step(prev_state, hi, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2)
+        best_state = _rk4_low_thrust_scalar_step(
+            prev_state, hi, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+            attitude_mode=attitude_mode, fixed_dir=fixed_dir,
+        )
         best_time_s = float(time_before_s) + hi
     last_side = 0
     for _ in range(10):
@@ -677,7 +792,10 @@ def _refine_low_thrust_metric_crossing_scalar(
         margin = 1.0e-12 * span
         if not (lo + margin < mid < hi - margin):
             mid = 0.5 * (lo + hi)
-        sm = _rk4_low_thrust_scalar_step(prev_state, mid, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2)
+        sm = _rk4_low_thrust_scalar_step(
+            prev_state, mid, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+            attitude_mode=attitude_mode, fixed_dir=fixed_dir,
+        )
         fm = target_sign * (_low_thrust_metric_scalar(sm[0], sm[1], sm[2], sm[3], sm[4], sm[5], mu, target_metric) - target_value_km)
         if fm >= 0.0:
             best_state = sm
@@ -699,7 +817,7 @@ def _refine_low_thrust_metric_crossing_scalar(
     return best_state, best_time_s
 
 
-def _integrate_low_thrust_to_target_metric(
+def _integrate_low_thrust_pass(
     config: dict[str, Any],
     r_start: np.ndarray,
     v_start: np.ndarray,
@@ -710,12 +828,15 @@ def _integrate_low_thrust_to_target_metric(
     yaw_angle_deg: float,
     *,
     integration_step_s: float,
-) -> dict[str, Any] | None:
+    attitude_mode: str,
+    fixed_dir: tuple[float, float, float] | None,
+    record_trajectory: bool = False,
+) -> tuple[dict[str, Any] | None, list[tuple[float, float, float, float]]]:
     engine = config["engine"]
     burn_limit = config["burn_limit"]
     max_burn_s = max(0.0, float(burn_limit["max_total_burn_time_min"]) * 60.0)
     if max_burn_s <= 0.0 or mass_kg <= 1.0:
-        return None
+        return None, []
     _require_j2_enabled(config)
     earth = config["earth"]
     mu = float(earth["mu_km3_s2"])
@@ -752,6 +873,7 @@ def _integrate_low_thrust_to_target_metric(
     )
     current_s = float(burn_start_s)
     elapsed_burn_s = 0.0
+    traj: list[tuple[float, float, float, float]] = [(current_s, state[0], state[1], state[2])] if record_trajectory else []
     start_value = _low_thrust_metric_scalar(state[0], state[1], state[2], state[3], state[4], state[5], mu, target_metric)
     target_sign = 1.0 if target_val >= start_value else -1.0
     previous_state = state
@@ -761,7 +883,7 @@ def _integrate_low_thrust_to_target_metric(
     active_phase = "settle" if settle_limit_s > 0.0 else "orbit_control"
     ideal_delta_v_mps = 0.0
     if reached:
-        return _low_thrust_result_from_state(
+        res = _low_thrust_result_from_state(
             config,
             np.asarray(state, dtype=float),
             burn_start_s,
@@ -770,6 +892,9 @@ def _integrate_low_thrust_to_target_metric(
             settle_duration_s=0.0,
             phase=active_phase,
         )
+        res["attitude_mode"] = attitude_mode
+        res["inertial_thrust_unit_j2000"] = list(fixed_dir) if fixed_dir is not None else None
+        return res, traj
     step_lim = float(integration_step_s)
     for phase_name, phase_duration_s, thrust_n, isp_s in phases:
         phase_elapsed_s = 0.0
@@ -778,7 +903,10 @@ def _integrate_low_thrust_to_target_metric(
             step_s = min(step_lim, phase_duration_s - phase_elapsed_s, max_burn_s - elapsed_burn_s)
             previous_state = state
             previous_s = current_s
-            state = _rk4_low_thrust_scalar_step(state, step_s, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2)
+            state = _rk4_low_thrust_scalar_step(
+                state, step_s, yaw_cos, yaw_sin, thrust_n, mdot, mu, j2_mu_re2,
+                attitude_mode=attitude_mode, fixed_dir=fixed_dir,
+            )
             current_s += step_s
             phase_elapsed_s += step_s
             elapsed_burn_s += step_s
@@ -786,7 +914,7 @@ def _integrate_low_thrust_to_target_metric(
                 current_value = _low_thrust_metric_scalar(state[0], state[1], state[2], state[3], state[4], state[5], mu, target_metric)
             except Exception as exc:
                 _log.debug("Continuous thrust target metric evaluation failed at s=%.1f: %s", current_s, exc)
-                return None
+                return None, traj
             current_error = target_sign * (current_value - target_val)
             if current_error >= 0.0 and previous_error <= 0.0:
                 state, current_s = _refine_low_thrust_metric_crossing_scalar(
@@ -804,12 +932,18 @@ def _integrate_low_thrust_to_target_metric(
                     target_metric,
                     target_val,
                     target_sign,
+                    attitude_mode=attitude_mode,
+                    fixed_dir=fixed_dir,
                 )
                 elapsed_burn_s = current_s - float(burn_start_s)
+                if record_trajectory:
+                    traj.append((current_s, state[0], state[1], state[2]))
                 if thrust_n > 0.0 and current_s > previous_s:
                     ideal_delta_v_mps += float(thrust_n) / float(previous_state[6]) * (current_s - previous_s)
                 reached = True
                 break
+            if record_trajectory:
+                traj.append((current_s, state[0], state[1], state[2]))
             if thrust_n > 0.0 and step_s > 0.0:
                 ideal_delta_v_mps += float(thrust_n) / float(previous_state[6]) * step_s
             previous_error = current_error
@@ -817,9 +951,9 @@ def _integrate_low_thrust_to_target_metric(
             active_phase = phase_name
             break
     if not reached:
-        return None
+        return None, traj
     settle_duration_s = min(settle_limit_s, elapsed_burn_s)
-    return _low_thrust_result_from_state(
+    res = _low_thrust_result_from_state(
         config,
         np.asarray(state, dtype=float),
         burn_start_s,
@@ -829,6 +963,176 @@ def _integrate_low_thrust_to_target_metric(
         phase=active_phase,
         delta_v_mps=ideal_delta_v_mps,
     )
+    res["attitude_mode"] = attitude_mode
+    res["inertial_thrust_unit_j2000"] = list(fixed_dir) if fixed_dir is not None else None
+    return res, traj
+
+
+def _interpolate_r_from_traj(traj: list[tuple[float, float, float, float]], t_target: float) -> np.ndarray:
+    if not traj:
+        return np.asarray([1.0, 0.0, 0.0], dtype=float)
+    if t_target <= traj[0][0]:
+        return np.asarray(traj[0][1:4], dtype=float)
+    if t_target >= traj[-1][0]:
+        return np.asarray(traj[-1][1:4], dtype=float)
+    for idx in range(len(traj) - 1):
+        t0, x0, y0, z0 = traj[idx]
+        t1, x1, y1, z1 = traj[idx + 1]
+        if t0 <= t_target <= t1:
+            dt = t1 - t0
+            a = 0.0 if dt <= 1.0e-12 else (t_target - t0) / dt
+            return np.asarray([x0 + a * (x1 - x0), y0 + a * (y1 - y0), z0 + a * (z1 - z0)], dtype=float)
+    return np.asarray(traj[-1][1:4], dtype=float)
+
+
+def _integrate_low_thrust_to_target_metric(
+    config: dict[str, Any],
+    r_start: np.ndarray,
+    v_start: np.ndarray,
+    mass_kg: float,
+    burn_start_s: float,
+    target_metric: str,
+    target_value_km: float,
+    yaw_angle_deg: float,
+    *,
+    integration_step_s: float,
+    burn_index: int | None = None,
+    attitude_mode: str | None = None,
+    inertial_thrust_unit_j2000: tuple[float, float, float] | list[float] | None = None,
+) -> dict[str, Any] | None:
+    att_mode = (
+        normalize_attitude_mode(attitude_mode)
+        if attitude_mode not in (None, "")
+        else resolve_burn_attitude_mode(config, burn_index)
+    )
+    if att_mode != ATTITUDE_MODE_INERTIAL_FIXED:
+        res, _ = _integrate_low_thrust_pass(
+            config,
+            r_start,
+            v_start,
+            mass_kg,
+            burn_start_s,
+            target_metric,
+            target_value_km,
+            yaw_angle_deg,
+            integration_step_s=integration_step_s,
+            attitude_mode=att_mode,
+            fixed_dir=None,
+            record_trajectory=False,
+        )
+        return res
+
+    # inertial_fixed mode
+    if inertial_thrust_unit_j2000 is not None and len(inertial_thrust_unit_j2000) == 3:
+        ux, uy, uz = (
+            float(inertial_thrust_unit_j2000[0]),
+            float(inertial_thrust_unit_j2000[1]),
+            float(inertial_thrust_unit_j2000[2]),
+        )
+        un = math.sqrt(ux * ux + uy * uy + uz * uz)
+        if un > 1.0e-12:
+            fixed_dir = (ux / un, uy / un, uz / un)
+            res, _ = _integrate_low_thrust_pass(
+                config,
+                r_start,
+                v_start,
+                mass_kg,
+                burn_start_s,
+                target_metric,
+                target_value_km,
+                yaw_angle_deg,
+                integration_step_s=integration_step_s,
+                attitude_mode=ATTITUDE_MODE_INERTIAL_FIXED,
+                fixed_dir=fixed_dir,
+                record_trajectory=False,
+            )
+            return res
+
+    anchor = resolve_inertial_anchor(config)
+    if anchor == INERTIAL_ANCHOR_IGNITION:
+        u0 = local_horizontal_yaw_direction(r_start, yaw_angle_deg)
+        u0n = float(np.linalg.norm(u0))
+        fixed_dir = (float(u0[0]) / u0n, float(u0[1]) / u0n, float(u0[2]) / u0n) if u0n > 1.0e-12 else (1.0, 0.0, 0.0)
+        res, _ = _integrate_low_thrust_pass(
+            config,
+            r_start,
+            v_start,
+            mass_kg,
+            burn_start_s,
+            target_metric,
+            target_value_km,
+            yaw_angle_deg,
+            integration_step_s=integration_step_s,
+            attitude_mode=ATTITUDE_MODE_INERTIAL_FIXED,
+            fixed_dir=fixed_dir,
+            record_trajectory=False,
+        )
+        return res
+
+    # Default midpoint anchor: pass 1 estimates midpoint position, pass 2 locks inertial unit vector
+    est_res, traj1 = _integrate_low_thrust_pass(
+        config,
+        r_start,
+        v_start,
+        mass_kg,
+        burn_start_s,
+        target_metric,
+        target_value_km,
+        yaw_angle_deg,
+        integration_step_s=max(float(integration_step_s), 60.0),
+        attitude_mode=ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW,
+        fixed_dir=None,
+        record_trajectory=True,
+    )
+    if est_res is None:
+        return None
+    mid_s = 0.5 * (float(burn_start_s) + float(est_res["settle_duration_s"]) + float(est_res["cutoff_s"]))
+    r_mid = _interpolate_r_from_traj(traj1, mid_s)
+    u1 = local_horizontal_yaw_direction(r_mid, yaw_angle_deg)
+    u1n = float(np.linalg.norm(u1))
+    fixed_dir = (float(u1[0]) / u1n, float(u1[1]) / u1n, float(u1[2]) / u1n) if u1n > 1.0e-12 else (1.0, 0.0, 0.0)
+    res2, traj2 = _integrate_low_thrust_pass(
+        config,
+        r_start,
+        v_start,
+        mass_kg,
+        burn_start_s,
+        target_metric,
+        target_value_km,
+        yaw_angle_deg,
+        integration_step_s=integration_step_s,
+        attitude_mode=ATTITUDE_MODE_INERTIAL_FIXED,
+        fixed_dir=fixed_dir,
+        record_trajectory=True,
+    )
+    if res2 is None:
+        return None
+    # One self-consistent refinement if midpoint direction shifted > 0.01 deg
+    mid_s2 = 0.5 * (float(burn_start_s) + float(res2["settle_duration_s"]) + float(res2["cutoff_s"]))
+    r_mid2 = _interpolate_r_from_traj(traj2, mid_s2)
+    u2 = local_horizontal_yaw_direction(r_mid2, yaw_angle_deg)
+    u2n = float(np.linalg.norm(u2))
+    if u2n > 1.0e-12:
+        fixed_dir2 = (float(u2[0]) / u2n, float(u2[1]) / u2n, float(u2[2]) / u2n)
+        dot_val = max(-1.0, min(1.0, fixed_dir[0] * fixed_dir2[0] + fixed_dir[1] * fixed_dir2[1] + fixed_dir[2] * fixed_dir2[2]))
+        if math.degrees(math.acos(dot_val)) > 0.01:
+            res3, _ = _integrate_low_thrust_pass(
+                config,
+                r_start,
+                v_start,
+                mass_kg,
+                burn_start_s,
+                target_metric,
+                target_value_km,
+                yaw_angle_deg,
+                integration_step_s=integration_step_s,
+                attitude_mode=ATTITUDE_MODE_INERTIAL_FIXED,
+                fixed_dir=fixed_dir2,
+                record_trajectory=False,
+            )
+            if res3 is not None:
+                return res3
+    return res2
 
 
 def _continuous_control_target(

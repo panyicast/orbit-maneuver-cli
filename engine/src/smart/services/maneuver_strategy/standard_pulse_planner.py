@@ -13,13 +13,17 @@ import numpy as np
 
 from .config import (
     MISSION_MODE_STANDARD_4BURN,
+    MISSION_MODE_STANDARD_NA,
     _burn_longitude_window,
     _first_post_a_control_km,
     _linear_range_excess,
     _per_burn_apsis_offset_min,
     _terminal_raan_constraint,
     _terminal_raan_delta_constraint,
+    is_standard_mode,
     normalize_design_maneuver_strategy_payload,
+    resolve_mission_mode,
+    resolve_standard_burn_count,
 )
 from .constants import BEIJING_OFFSET
 from .constraints import pulse_raan_eligibility_margin_deg
@@ -129,7 +133,9 @@ def _standard_4burn_simulate_candidate(
         front_alpha_cache = {}
     if apsis_cache is None:
         apsis_cache = {}
-    rp_list = _v51_rp_from_x(config, 3, fixed_rp, variable_indices, x)
+    n_front = len(q_aa)
+    n_term = n_front + 1
+    rp_list = _v51_rp_from_x(config, n_front, fixed_rp, variable_indices, x)
     rp_map = {idx + 1: float(val) for idx, val in enumerate(rp_list)}
     mu = float(config["earth"]["mu_km3_s2"])
     a_target = float(config["target"]["a_km"])
@@ -138,7 +144,6 @@ def _standard_4burn_simulate_candidate(
     t0, _ = _cached_t0_and_gmst(str(config["initial"]["t0_epoch"]))
     mass_kg = float(config["initial"]["m0_kg"])
     duration_limit = float(config["burn_limit"]["max_total_burn_time_min"])
-    n_front = 3  # MV1, MV2, MV3; MV4 is terminal apogee burn
 
     first_elapsed, first_r, first_v, _first_lon = first
     elapsed_s = float(first_elapsed)
@@ -244,20 +249,21 @@ def _standard_4burn_simulate_candidate(
         prev_pre_apsis = next_offset_min < -1.0e-6
         lon_deg = _longitude_deg(config, r, elapsed_s)
 
-    # MV4: Terminal apogee burn -> circularize at target a_km and close target i_deg
+    # Terminal apogee burn (MV_{n_term}) -> circularize at target a_km and close target i_deg
     # If target inclination is below geocentric latitude at exact apogee (e.g., equatorial GEO i=0
-    # after J2 apsidal drift), shift MV4 to the nearby equatorial node so i_target is reachable.
-    mv4_offset_min = _burn_offset(4)
+    # after J2 apsidal drift), shift terminal burn to the nearby equatorial node so i_target is reachable.
+    mv4_offset_min = _burn_offset(n_term)
     r_norm4 = float(np.linalg.norm(r))
     lat4_abs_deg = abs(math.degrees(math.asin(float(np.clip(r[2] / max(r_norm4, 1.0e-9), -1.0, 1.0)))))
     if i_target < lat4_abs_deg - 1.0e-4 and abs(mv4_offset_min) <= 1.0e-9:
+        trim_enabled = bool(config.get("standard_transfer", {}).get("allow_equatorial_trim_burn", False))
         node_state = _find_near_apsis_equatorial_node(
             config,
             r,
             v,
             elapsed_s,
             min_elapsed_s=burns[-1].elapsed_min * 60.0 + 60.0,
-            max_offset_min=45.0,
+            max_offset_min=150.0 if trim_enabled else 45.0,
         )
         if node_state is not None:
             node_elapsed_s, node_r, node_v = node_state
@@ -267,7 +273,7 @@ def _standard_4burn_simulate_candidate(
 
     term = _v51_apogee_to_fixed_a_i(config, r, v, a_target, i_target, allow_min_i_clamp=True)
     if term is None:
-        return {"success": False, "reason": "MV4 terminal apogee solve infeasible", "q_aa": q_aa, "q_ap": 0}
+        return {"success": False, "reason": f"MV{n_term} terminal apogee solve infeasible", "q_aa": q_aa, "q_ap": 0}
     dv4 = float(term["dv_mps"])
     alpha4 = float(term["alpha_deg"])
     v_post4 = np.asarray(term["v_plus"], dtype=float) if "v_plus" in term else (v + (dv4 / 1000.0) * _local_horizontal_direction(r, alpha4))
@@ -276,8 +282,8 @@ def _standard_4burn_simulate_candidate(
     burn_time4 = float(bt4['total_burn_time_min'])
     prop4 = float(bt4['propellant_kg'])
     post_mass4 = max(1.0, mass_kg - prop4)
-    raw_win4 = _burn_longitude_window(config, 4, kind="raw")
-    plan_win4 = _burn_longitude_window(config, 4, kind="planning")
+    raw_win4 = _burn_longitude_window(config, n_term, kind="raw")
+    plan_win4 = _burn_longitude_window(config, n_term, kind="planning")
     raw_lon_excess += _window_distance(lon_deg, raw_win4)
     plan_lon_excess += _window_distance(lon_deg, plan_win4)
     max_burn_time = max(max_burn_time, burn_time4)
@@ -286,7 +292,7 @@ def _standard_4burn_simulate_candidate(
 
     burns.append(
         DesignManeuverBurn(
-            index=4,
+            index=n_term,
             burn_type="terminal_apogee",
             apsis="A",
             elapsed_min=elapsed_s / 60.0,
@@ -564,7 +570,7 @@ def _standard_4burn_optimize_sequence(
         if hi_last <= low_eff + 50.0:
             continue
 
-        grid_vals = np.linspace(low_eff, hi_last, 9)
+        grid_vals = np.linspace(low_eff, hi_last, 15)
         grid_evals: list[tuple[float, dict[str, Any]]] = []
         for val in grid_vals:
             x_try = base_x.copy()
@@ -695,7 +701,9 @@ def _standard_4burn_prepare_problem(
     earth = config["earth"]
     hard_cfg = config["hard_constraint_planner"]
     re_km = float(earth["Re_km"])
-    front_count = 3
+    resolved_mode = resolve_mission_mode(config)
+    total_n = resolve_standard_burn_count(config, resolved_mode)
+    front_count = max(1, total_n - 1)
 
     first_elapsed, first_r, first_v, first_lon = _find_initial_burn_event(config, *_initial_state_km(config), "A")
     first = (first_elapsed, first_r, first_v, first_lon)
@@ -731,7 +739,15 @@ def find_standard_4burn_feasible_q_sequences(
 ) -> list[dict[str, Any]]:
     """Two-body full scan + J2 validation for standard transfer 4-apogee (A,A,A,A) q sequences."""
     source_config = copy.deepcopy(normalize_design_maneuver_strategy_payload(payload))
-    source_config["planner"]["mission_mode"] = MISSION_MODE_STANDARD_4BURN
+    cur_mode = resolve_mission_mode(source_config)
+    if not is_standard_mode(cur_mode):
+        cur_mode = MISSION_MODE_STANDARD_4BURN
+    source_config["planner"]["mission_mode"] = cur_mode
+    q_aa_user_for_count = [int(v) for v in source_config["hard_constraint_planner"].get("q_AA_user", [])]
+    if str(source_config["apsis"].get("pattern_mode", "auto")) == "user" and q_aa_user_for_count:
+        n_from_q = len(q_aa_user_for_count) + 1
+        source_config["maneuver_count"]["user"] = n_from_q
+        source_config["planner"]["maneuver_count_user"] = n_from_q
     source_config["apsis"]["pattern_mode"] = "auto"
     source_config["hard_constraint_planner"]["q_AA_user"] = []
     source_config["hard_constraint_planner"]["q_AP_user"] = None
@@ -801,9 +817,15 @@ def plan_standard_4burn_pulse(
     warnings: list[str] | None = None,
     feasibility_only: bool = False,
 ) -> DesignManeuverResult:
-    """Hard-constrained pulse planner for standard transfer 4-apogee (A,A,A,A) mode."""
+    """Hard-constrained pulse planner for standard transfer N-apogee (N=2..8) mode."""
     cfg = copy.deepcopy(normalize_design_maneuver_strategy_payload(config))
-    cfg["planner"]["mission_mode"] = MISSION_MODE_STANDARD_4BURN
+    resolved_mode = resolve_mission_mode(cfg)
+    if not is_standard_mode(resolved_mode):
+        resolved_mode = MISSION_MODE_STANDARD_NA if actual_count != 4 else MISSION_MODE_STANDARD_4BURN
+    cfg["planner"]["mission_mode"] = resolved_mode
+    if actual_count >= 2 and resolved_mode == MISSION_MODE_STANDARD_NA and int(cfg["maneuver_count"].get("user", 0)) <= 0:
+        cfg["maneuver_count"]["user"] = int(actual_count)
+        cfg["planner"]["maneuver_count_user"] = int(actual_count)
     warnings = list(warnings or [])
 
     initial = cfg["initial"]
@@ -890,17 +912,18 @@ def plan_standard_4burn_pulse(
     last_burn = burns[-1]
     q_seq_list = [int(v) for v in best["q_aa"]]
 
+    total_burns = len(burns)
     summary: dict[str, Any] = {
-        "mission_mode": MISSION_MODE_STANDARD_4BURN,
+        "mission_mode": resolved_mode,
         "orbit_type": orbit_type,
         "initial_apogee_altitude_km": h_a0,
         "sync_altitude_km": h_sync,
         "estimated_total_delta_v_mps": float(dv_total_est or best["total_dv_mps"]),
         "design_single_burn_dv_mps": float(design_dv),
-        "recommended_maneuver_count": 4,
-        "actual_maneuver_count": 4,
+        "recommended_maneuver_count": int(total_burns),
+        "actual_maneuver_count": int(total_burns),
         "user_maneuver_count": int(user_count),
-        "apsis_pattern": "A,A,A,A",
+        "apsis_pattern": ",".join(["A"] * total_burns),
         "q_sequence": ",".join(str(v) for v in q_seq_list),
         "total_delta_v_mps": float(best["total_dv_mps"]),
         "total_propellant_kg": float(best["propellant_kg"]),
@@ -915,7 +938,7 @@ def plan_standard_4burn_pulse(
         "final_raan_deg": float(last_burn.post_raan_deg),
         "final_longitude_deg_e": float(last_burn.longitude_deg_e),
         "phase_diagnostics": {
-            "mission_mode": MISSION_MODE_STANDARD_4BURN,
+            "mission_mode": resolved_mode,
             "best_q_sequence": q_seq_list,
             "hard_constraint_feasible": bool(feasible),
             "best_violations": dict(best_violations),

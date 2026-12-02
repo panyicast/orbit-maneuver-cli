@@ -7,7 +7,14 @@ from typing import Any
 
 from smart.domain.models import OrbitalElements
 from smart.services.earth_orientation import format_utc, utc_now_iso_z
+from smart.services.thrust_direction import (
+    ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW,
+    INERTIAL_ANCHOR_MIDPOINT,
+    normalize_attitude_mode,
+    normalize_inertial_anchor,
+)
 from .hpop_force_model import DEFAULT_HPOP_CONFIG, normalize_hpop_config
+from .initial_state import normalize_initial_section
 
 def default_design_maneuver_strategy_payload() -> dict[str, Any]:
     return {
@@ -61,6 +68,9 @@ def default_design_maneuver_strategy_payload() -> dict[str, Any]:
             "Isp_set_s": 290.0,
             "tau_set_s": 240.0,
             "use_settling": True,
+            "attitude_mode": ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW,
+            "per_burn_attitude_modes": {},
+            "inertial_anchor": INERTIAL_ANCHOR_MIDPOINT,
         },
         "burn_limit": {
             "include_settling_in_burn_time": True,
@@ -112,6 +122,8 @@ def default_design_maneuver_strategy_payload() -> dict[str, Any]:
             "strategy": "n_apogee",
             "use_fixed_tail": False,
             "terminal_reserve_mps": 0.0,
+            "allow_equatorial_trim_burn": False,
+            "equatorial_trim_e_threshold": 5.0e-3,
         },
         "apsis": {
             "pattern_mode": "auto",
@@ -214,6 +226,10 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
     source_apsis_cfg = source.get("apsis")
     if isinstance(source_apsis_cfg, dict) and "per_burn_apsis_offset_min" in source_apsis_cfg:
         explicit_per_burn_offsets = _parse_index_float_map(source_apsis_cfg.get("per_burn_apsis_offset_min"))
+    explicit_per_burn_attitudes = None
+    source_engine_cfg = source.get("engine")
+    if isinstance(source_engine_cfg, dict) and "per_burn_attitude_modes" in source_engine_cfg:
+        explicit_per_burn_attitudes = _parse_per_burn_attitude_modes(source_engine_cfg.get("per_burn_attitude_modes"))
     source = _coerce_hard_constraint_source(source)
     result = _merge_dict(defaults, source)
 
@@ -221,8 +237,12 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
     result["planner"]["force_user_count"] = bool(result["planner"].get("force_user_count", True))
     result["planner"]["maneuver_count_user"] = max(0, int(result["planner"].get("maneuver_count_user", 0)))
     result["planner"]["mission_mode"] = normalize_mission_mode(result["planner"].get("mission_mode", "auto"))
-    result["initial"]["t0_epoch"] = format_utc(str(result["initial"].get("t0_epoch") or utc_now_iso_z()))
-    result["initial"]["state_input_type"] = str(result["initial"].get("state_input_type", "keplerian"))
+
+    for key in ("mu_km3_s2", "Re_km", "J2", "omega_e_rad_s", "numerical_propagation_step_s"):
+        result["earth"][key] = float(result["earth"].get(key, defaults["earth"][key]))
+
+    source_initial = source.get("initial") if isinstance(source.get("initial"), dict) else None
+    normalize_initial_section(result, source_initial)
 
     for section, keys in {
         "initial": ("m0_kg", "a_km", "e", "i_deg", "lon_node_deg", "argp_deg", "mean_anomaly_deg"),
@@ -334,6 +354,18 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
 
     result["earth"]["use_J2"] = True
     result["engine"]["use_settling"] = bool(result["engine"].get("use_settling", True))
+    result["engine"]["attitude_mode"] = normalize_attitude_mode(
+        result["engine"].get("attitude_mode", ATTITUDE_MODE_LOCAL_HORIZONTAL_YAW)
+    )
+    result["engine"]["inertial_anchor"] = normalize_inertial_anchor(
+        result["engine"].get("inertial_anchor", INERTIAL_ANCHOR_MIDPOINT)
+    )
+    if explicit_per_burn_attitudes is not None:
+        result["engine"]["per_burn_attitude_modes"] = explicit_per_burn_attitudes
+    else:
+        result["engine"]["per_burn_attitude_modes"] = _parse_per_burn_attitude_modes(
+            result["engine"].get("per_burn_attitude_modes", {})
+        )
     result["burn_limit"]["include_settling_in_burn_time"] = bool(
         result["burn_limit"].get("include_settling_in_burn_time", True)
     )
@@ -343,6 +375,14 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
     result["supersynchronous_transfer"]["tail_fixed_count"] = max(
         0,
         int(result["supersynchronous_transfer"].get("tail_fixed_count", 2)),
+    )
+    raw_trim_flag = result["standard_transfer"].get("allow_equatorial_trim_burn", False)
+    if isinstance(raw_trim_flag, str) and raw_trim_flag.strip().lower() == "auto":
+        result["standard_transfer"]["allow_equatorial_trim_burn"] = "auto"
+    else:
+        result["standard_transfer"]["allow_equatorial_trim_burn"] = bool(raw_trim_flag)
+    result["standard_transfer"]["equatorial_trim_e_threshold"] = max(
+        1.0e-5, float(result["standard_transfer"].get("equatorial_trim_e_threshold", 5.0e-3))
     )
     result["distribution"]["allow_small_dv_correction"] = bool(
         result["distribution"].get("allow_small_dv_correction", True)
@@ -552,6 +592,26 @@ def _number_pair(value: object, default: list[float]) -> list[float]:
     return [float(default[0]), float(default[1])]
 
 
+def _parse_per_burn_attitude_modes(value: object) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    parsed: dict[str, str] = {}
+    for raw_key, raw_mode in value.items():
+        key_text = str(raw_key).strip()
+        if key_text.upper().startswith("MV"):
+            key_text = key_text[2:].strip()
+        if not key_text or raw_mode in (None, ""):
+            continue
+        try:
+            burn_index = int(float(key_text))
+        except (TypeError, ValueError):
+            continue
+        if burn_index < 1:
+            continue
+        parsed[str(burn_index)] = normalize_attitude_mode(raw_mode)
+    return dict(sorted(parsed.items(), key=lambda item: int(item[0])))
+
+
 def _parse_per_burn_longitude_windows(value: object) -> dict[str, list[float]]:
     if not isinstance(value, dict):
         return {}
@@ -668,6 +728,27 @@ def config_from_orbital_elements(
     mass_kg: float | None = None,
 ) -> dict[str, Any]:
     config = normalize_design_maneuver_strategy_payload(payload)
+    for key in (
+        "hp_km",
+        "ha_km",
+        "raan_deg",
+        "true_anomaly_deg",
+        "r_km",
+        "v_km_s",
+        "r_m",
+        "v_m_s",
+        "r_ecef_km",
+        "v_ecef_km_s",
+        "r_ecef_m",
+        "v_ecef_m_s",
+        "tle_line1",
+        "tle_line2",
+        "tle",
+        "use_tle_epoch",
+        "_tle_epoch_resolved",
+    ):
+        config["initial"].pop(key, None)
+    config["initial"]["state_input_type"] = "keplerian"
     config["initial"]["t0_epoch"] = format_utc(epoch_utc)
     config["initial"]["a_km"] = float(elements.semi_major_axis_km)
     config["initial"]["e"] = float(elements.eccentricity)
@@ -709,6 +790,8 @@ def parse_q_sequence(q_sequence: Any) -> list[int]:
 MISSION_MODE_AUTO = "auto"
 MISSION_MODE_SUPERSYNC_5BURN = "supersync_5burn"
 MISSION_MODE_STANDARD_4BURN = "standard_4burn"
+MISSION_MODE_SUPERSYNC_NA1P = "supersync_na1p"
+MISSION_MODE_STANDARD_NA = "standard_na"
 _MISSION_MODE_ALIASES = {
     "": MISSION_MODE_AUTO,
     "auto": MISSION_MODE_AUTO,
@@ -718,12 +801,27 @@ _MISSION_MODE_ALIASES = {
     "supersynchronous_transfer": MISSION_MODE_SUPERSYNC_5BURN,
     "4a1p": MISSION_MODE_SUPERSYNC_5BURN,
     "5burn": MISSION_MODE_SUPERSYNC_5BURN,
+    "supersync_na1p": MISSION_MODE_SUPERSYNC_NA1P,
+    "supersync_nburn": MISSION_MODE_SUPERSYNC_NA1P,
+    "na1p": MISSION_MODE_SUPERSYNC_NA1P,
+    "(n-1)a+1p": MISSION_MODE_SUPERSYNC_NA1P,
     "standard_4burn": MISSION_MODE_STANDARD_4BURN,
     "standard": MISSION_MODE_STANDARD_4BURN,
     "standard_transfer": MISSION_MODE_STANDARD_4BURN,
     "4a": MISSION_MODE_STANDARD_4BURN,
     "4burn": MISSION_MODE_STANDARD_4BURN,
+    "standard_na": MISSION_MODE_STANDARD_NA,
+    "standard_nburn": MISSION_MODE_STANDARD_NA,
+    "na": MISSION_MODE_STANDARD_NA,
 }
+
+
+def is_supersync_mode(mode: Any) -> bool:
+    return str(mode or "").strip().lower() in (MISSION_MODE_SUPERSYNC_5BURN, MISSION_MODE_SUPERSYNC_NA1P)
+
+
+def is_standard_mode(mode: Any) -> bool:
+    return str(mode or "").strip().lower() in (MISSION_MODE_STANDARD_4BURN, MISSION_MODE_STANDARD_NA)
 
 
 def normalize_mission_mode(mode: Any) -> str:
@@ -731,7 +829,7 @@ def normalize_mission_mode(mode: Any) -> str:
     if raw in _MISSION_MODE_ALIASES:
         return _MISSION_MODE_ALIASES[raw]
     raise ValueError(
-        f"不支持的 mission_mode: {mode!r}（仅支持 'auto'、'supersync_5burn'、'standard_4burn'）"
+        f"不支持的 mission_mode: {mode!r}（仅支持 'auto'、'supersync_5burn'、'supersync_na1p'、'standard_4burn'、'standard_na'）"
     )
 
 
@@ -740,11 +838,7 @@ def resolve_mission_mode(
     *,
     mission_mode: str | None = None,
 ) -> str:
-    """Resolve concrete mission mode ('supersync_5burn' or 'standard_4burn').
-
-    Priority: explicit ``mission_mode`` arg > ``config['planner']['mission_mode']`` >
-    auto classification from initial apogee radius vs target semi-major axis.
-    """
+    """Resolve concrete mission mode ('supersync_5burn', 'supersync_na1p', 'standard_4burn', or 'standard_na')."""
     cfg = normalize_design_maneuver_strategy_payload(config)
     if mission_mode not in (None, ""):
         explicit = normalize_mission_mode(mission_mode)
@@ -757,9 +851,40 @@ def resolve_mission_mode(
     r_a0 = float(initial["a_km"]) * (1.0 + float(initial["e"]))
     a_target = float(cfg["target"]["a_km"])
     orbit_type = _classify_orbit(cfg, r_a0, a_target)
+    user_n = int(cfg["maneuver_count"].get("user", 0))
     if orbit_type == "standard_transfer":
+        if user_n >= 2 and user_n != 4:
+            return MISSION_MODE_STANDARD_NA
         return MISSION_MODE_STANDARD_4BURN
+    if user_n >= 3 and user_n != 5:
+        return MISSION_MODE_SUPERSYNC_NA1P
     return MISSION_MODE_SUPERSYNC_5BURN
+
+
+def resolve_standard_burn_count(config: dict[str, Any], resolved_mode: str) -> int:
+    if resolved_mode == MISSION_MODE_STANDARD_4BURN:
+        return 4
+    hard_cfg = config.get("hard_constraint_planner", {})
+    q_aa_user = [int(v) for v in hard_cfg.get("q_AA_user", [])]
+    if str(config.get("apsis", {}).get("pattern_mode", "auto")) == "user" and 1 <= len(q_aa_user) <= 7:
+        return len(q_aa_user) + 1
+    user_n = int(config.get("maneuver_count", {}).get("user", 0))
+    if user_n >= 2:
+        return max(2, min(8, user_n))
+    return 4
+
+
+def resolve_supersync_burn_count(config: dict[str, Any], resolved_mode: str, *, recommended_count: int = 5) -> int:
+    if resolved_mode == MISSION_MODE_SUPERSYNC_5BURN:
+        return 5
+    hard_cfg = config.get("hard_constraint_planner", {})
+    q_aa_user = [int(v) for v in hard_cfg.get("q_AA_user", [])]
+    if str(config.get("apsis", {}).get("pattern_mode", "auto")) == "user" and 1 <= len(q_aa_user) <= 6:
+        return len(q_aa_user) + 2
+    user_n = int(config.get("maneuver_count", {}).get("user", 0))
+    if user_n >= 3:
+        return max(3, min(8, user_n))
+    return max(3, min(8, int(recommended_count)))
 
 
 def apply_mission_mode_override(
@@ -796,6 +921,39 @@ def apply_user_q_sequence_override(
         updated["hard_constraint_planner"]["q_AP_user"] = None
         updated["maneuver_count"]["user"] = 4
         updated["planner"]["maneuver_count_user"] = 4
+        return normalize_design_maneuver_strategy_payload(updated)
+
+    if resolved_mode == MISSION_MODE_STANDARD_NA:
+        if not (1 <= len(parsed) <= 7):
+            raise ValueError(
+                f"标准转移 N 次远地点（standard_na, N=2~8）的 q_sequence 必须包含 1~7 个元素，实际收到: {q_sequence!r}"
+            )
+        q_aa = [max(1, int(v)) for v in parsed]
+        total_count = len(q_aa) + 1
+        updated["apsis"]["pattern_mode"] = "user"
+        updated["apsis"]["pattern_user"] = ",".join(["A"] * total_count)
+        updated["apsis"]["q_sequence_user"] = list(q_aa)
+        updated["hard_constraint_planner"]["q_AA_user"] = list(q_aa)
+        updated["hard_constraint_planner"]["q_AP_user"] = None
+        updated["maneuver_count"]["user"] = total_count
+        updated["planner"]["maneuver_count_user"] = total_count
+        return normalize_design_maneuver_strategy_payload(updated)
+
+    if resolved_mode == MISSION_MODE_SUPERSYNC_NA1P:
+        if not (2 <= len(parsed) <= 7):
+            raise ValueError(
+                f"超同步 N 次变轨（supersync_na1p, N=3~8）的 q_sequence 必须包含 2~7 个元素（前 N-2 个远地点间隔 + 1 个近地点间隔），实际收到: {q_sequence!r}"
+            )
+        q_aa = [max(1, int(v)) for v in parsed[:-1]]
+        q_ap = max(0, int(parsed[-1]))
+        total_count = len(q_aa) + 2
+        updated["apsis"]["pattern_mode"] = "user"
+        updated["apsis"]["pattern_user"] = ",".join(["A"] * (total_count - 1) + ["P"])
+        updated["apsis"]["q_sequence_user"] = list(q_aa)
+        updated["hard_constraint_planner"]["q_AA_user"] = list(q_aa)
+        updated["hard_constraint_planner"]["q_AP_user"] = int(q_ap)
+        updated["maneuver_count"]["user"] = total_count
+        updated["planner"]["maneuver_count_user"] = total_count
         return normalize_design_maneuver_strategy_payload(updated)
 
     if len(parsed) != 4:
