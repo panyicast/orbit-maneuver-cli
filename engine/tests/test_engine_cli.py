@@ -861,6 +861,12 @@ def test_hpop_force_model_gravity_and_perturbations() -> None:
     assert 1.0e-7 < tb_diff_m_s2 < 5.0e-5
     assert 1.0e-9 < srp_diff_m_s2 < 1.0e-6
 
+    # 4. Future epoch beyond earth_latest_high_prec.bpc falls back gracefully to IAU_EARTH
+    et_future = utc_to_et("2027-06-15T12:00:00Z")
+    acc_future = hpop_accel_km_s2(r_km, v_km, et_future, mass_kg=4000.0, hpop_cfg=cfg_full)
+    assert np.all(np.isfinite(acc_future))
+    assert 2.0e-4 < float(np.linalg.norm(acc_future)) < 2.5e-4
+
 
 def test_f4_5burn_hpop_verify_and_refine(tmp_path: Path) -> None:
     f4_cfg = json.loads((PRESETS_F4 / "design_maneuver_strategy.json").read_text(encoding="utf-8"))

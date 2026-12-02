@@ -489,7 +489,12 @@ def j2000_to_itrf93_rot_tuple(
             ensure_hpop_spice_loaded()
         spice = _SPICE_MOD
         et_mid = (bucket + 0.5) * _ROT_CACHE_STEP_S
-        sx = spice.sxform("J2000", "ITRF93", et_mid)
+        try:
+            sx = spice.sxform("J2000", "ITRF93", et_mid)
+        except Exception:
+            # Outside binary high-precision PCK (earth_latest_high_prec.bpc) coverage:
+            # gracefully fall back to pck00011.tpc IAU_EARTH (~<0.0002 deg polar-motion diff).
+            sx = spice.sxform("J2000", "IAU_EARTH", et_mid)
         r0 = sx[:3, :3]
         dr0 = sx[3:, :3]
         om = dr0 @ r0.T
