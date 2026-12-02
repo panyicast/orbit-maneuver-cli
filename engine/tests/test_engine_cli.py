@@ -665,6 +665,31 @@ def test_continuous_thrust_global_optimal_across_all_q(tmp_path: Path) -> None:
         if row["hard_constraint_passed"] and not row["selected"]:
             assert winner["total_propellant_kg"] <= row["total_propellant_kg"] + 1.0e-3
 
+    # F4 Top-1 vs Top-2 gap at 60s (~1.7 kg) is below default 2.0 kg margin, so both must be 10s fine-verified
+    assert evals[0]["fine_verified"] is True
+    assert evals[1]["fine_verified"] is True
+    assert opt_res["artifacts"]["sample_count"] > 5000
+
+    # Setting close_candidate_propellant_margin_kg=0.0 disables Top-2 10s re-verification
+    no_recheck_cfg = json.loads(json.dumps(f4_cfg))
+    no_recheck_cfg["continuous_thrust_optimizer"]["close_candidate_propellant_margin_kg"] = 0.0
+    opt_no_recheck = engine_cli.dispatch_request(
+        {
+            "command": "maneuver_optimize",
+            "payload": {
+                "plan_result": opt_res["plan_result"],
+                "config": no_recheck_cfg,
+                "output_dir": str(tmp_path / "global_no_recheck"),
+                "satellite_name": "F4_GlobalNoRecheck",
+                "export_xlsx": False,
+            },
+        }
+    )
+    evals_nr = opt_no_recheck["q_sequence_evaluations"]
+    assert len(evals_nr) >= 2
+    assert evals_nr[0]["fine_verified"] is True
+    assert evals_nr[1]["fine_verified"] is False
+
 
 def test_continuous_thrust_user_specified_q_sequence_optimal(tmp_path: Path) -> None:
     f4_cfg = json.loads((PRESETS_F4 / "design_maneuver_strategy.json").read_text(encoding="utf-8"))

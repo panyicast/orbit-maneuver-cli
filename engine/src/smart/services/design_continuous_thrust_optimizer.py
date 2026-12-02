@@ -478,6 +478,7 @@ def _summarize_q_evaluation(
     *,
     violation_score: float,
     selected: bool = False,
+    fine_verified: bool = False,
 ) -> dict[str, Any]:
     mv5 = opt_res.parameters[-1] if opt_res.parameters else None
     raan_deg = float(mv5.post_raan_deg) if mv5 is not None else 0.0
@@ -498,6 +499,7 @@ def _summarize_q_evaluation(
         "terminal_raan_delta_deg": raan_delta_deg,
         "max_burn_duration_min": max_dur,
         "apsis_offsets_min": apsis_offsets,
+        "fine_verified": bool(fine_verified),
         "selected": bool(selected),
     }
 
@@ -603,6 +605,7 @@ def optimize_continuous_thrust_strategy(
             opt_res,
             violation_score=hc["violation_score"],
             selected=True,
+            fine_verified=True,
         )
         opt_res = replace(
             opt_res,
@@ -693,6 +696,7 @@ def optimize_continuous_thrust_strategy(
             opt_res,
             violation_score=hc["violation_score"],
             selected=True,
+            fine_verified=True,
         )
         opt_res = replace(
             opt_res,
@@ -734,43 +738,119 @@ def optimize_continuous_thrust_strategy(
         raise ValueError("全局连续推力优化未能对任何候选 q 序列生成有效解。")
 
     evaluated.sort(key=lambda item: item[0])
-    _win_rank, win_q, win_plan, _win_fast_opt, _win_fast_hc = evaluated[0]
-
-    if progress_callback is not None:
-        progress_callback(
-            total_cands + 1,
-            total_cands + 2,
-            f"正在对全局最优 q 序列 {win_q} 执行 10s 高精度复算...",
-        )
-    final_opt = optimize_continuous_thrust_chain_parameters(
-        win_plan,
-        include_orbit_history=True,
-        optimization_scope="global_all_q",
+    close_margin_kg = max(
+        0.0,
+        float(cfg["continuous_thrust_optimizer"].get("close_candidate_propellant_margin_kg", 2.0)),
     )
-    final_hc = evaluate_continuous_hard_constraints(cfg, final_opt.parameters)
+    need_close_recheck = (
+        close_margin_kg > 0.0
+        and len(evaluated) >= 2
+        and bool(evaluated[0][4]["passed"])
+        and bool(evaluated[1][4]["passed"])
+        and (float(evaluated[1][3].total_propellant_kg) - float(evaluated[0][3].total_propellant_kg))
+        < close_margin_kg
+    )
 
-    q_evals: list[dict[str, Any]] = []
-    for _rank, q_seq, _c_plan, fast_opt, hc in evaluated:
-        if q_seq == win_q:
-            q_evals.append(
-                _summarize_q_evaluation(
-                    cfg,
-                    win_q,
-                    final_opt,
-                    violation_score=final_hc["violation_score"],
-                    selected=True,
+    fine_verified_by_q: dict[
+        tuple[int, ...],
+        tuple[tuple[float, float, float, float], list[int], DesignManeuverResult, ContinuousThrustOptimizationResult, dict[str, Any]],
+    ] = {}
+
+    if need_close_recheck:
+        recheck_entries = evaluated[:2]
+        fine_candidates: list[
+            tuple[tuple[float, float, float, float], list[int], DesignManeuverResult, ContinuousThrustOptimizationResult, dict[str, Any]]
+        ] = []
+        for idx, (_r_key, q_seq, c_plan, _f_opt, _f_hc) in enumerate(recheck_entries, start=1):
+            if progress_callback is not None:
+                progress_callback(
+                    total_cands + idx,
+                    total_cands + 3,
+                    f"近距候选 10s 精算复核 {q_seq} ({idx}/2)...",
                 )
+            fine_opt = optimize_continuous_thrust_chain_parameters(
+                c_plan,
+                include_orbit_history=False,
+                optimization_scope="global_all_q",
             )
+            fine_hc = evaluate_continuous_hard_constraints(cfg, fine_opt.parameters)
+            fine_e = float(fine_opt.parameters[-1].post_e) if fine_opt.parameters else 0.0
+            fine_rank = continuous_candidate_rank_key(
+                fine_hc["passed"],
+                fine_hc["violation_score"],
+                fine_opt.total_propellant_kg,
+                terminal_e=fine_e,
+            )
+            entry = (fine_rank, q_seq, c_plan, fine_opt, fine_hc)
+            fine_candidates.append(entry)
+            fine_verified_by_q[tuple(q_seq)] = entry
+
+        fine_candidates.sort(key=lambda item: item[0])
+        _win_rank, win_q, win_plan, win_fine_opt, _win_fine_hc = fine_candidates[0]
+        if progress_callback is not None:
+            progress_callback(
+                total_cands + 3,
+                total_cands + 3,
+                f"正在为最终胜出 q 序列 {win_q} 生成完整 10s 轨道历史...",
+            )
+        history_rows, burn_states = _build_continuous_orbit_history_and_burn_states(
+            cfg, win_fine_opt.parameters
+        )
+        final_opt = replace(
+            win_fine_opt,
+            orbit_history_rows=history_rows,
+            burn_states=burn_states,
+        )
+    else:
+        _win_rank, win_q, win_plan, _win_fast_opt, _win_fast_hc = evaluated[0]
+        if progress_callback is not None:
+            progress_callback(
+                total_cands + 1,
+                total_cands + 2,
+                f"正在对全局最优 q 序列 {win_q} 执行 10s 高精度复算...",
+            )
+        final_opt = optimize_continuous_thrust_chain_parameters(
+            win_plan,
+            include_orbit_history=True,
+            optimization_scope="global_all_q",
+        )
+        final_hc = evaluate_continuous_hard_constraints(cfg, final_opt.parameters)
+        final_e = float(final_opt.parameters[-1].post_e) if final_opt.parameters else 0.0
+        final_rank = continuous_candidate_rank_key(
+            final_hc["passed"],
+            final_hc["violation_score"],
+            final_opt.total_propellant_kg,
+            terminal_e=final_e,
+        )
+        fine_verified_by_q[tuple(win_q)] = (final_rank, win_q, win_plan, final_opt, final_hc)
+
+    final_ranked_rows: list[tuple[tuple[float, float, float, float], dict[str, Any]]] = []
+    for fast_rank, q_seq, _c_plan, fast_opt, hc in evaluated:
+        q_key = tuple(q_seq)
+        if q_key in fine_verified_by_q:
+            f_rank, _fq, _fp, f_opt, f_hc = fine_verified_by_q[q_key]
+            row = _summarize_q_evaluation(
+                cfg,
+                q_seq,
+                f_opt,
+                violation_score=f_hc["violation_score"],
+                selected=(q_seq == win_q),
+                fine_verified=True,
+            )
+            final_ranked_rows.append((f_rank, row))
         else:
-            q_evals.append(
-                _summarize_q_evaluation(
-                    cfg,
-                    q_seq,
-                    fast_opt,
-                    violation_score=hc["violation_score"],
-                    selected=False,
-                )
+            row = _summarize_q_evaluation(
+                cfg,
+                q_seq,
+                fast_opt,
+                violation_score=hc["violation_score"],
+                selected=False,
+                fine_verified=False,
             )
+            final_ranked_rows.append((fast_rank, row))
+
+    final_ranked_rows.sort(key=lambda item: (0 if item[1]["selected"] else 1, item[0]))
+    q_evals = [row for _rank, row in final_ranked_rows]
 
     final_opt = replace(
         final_opt,

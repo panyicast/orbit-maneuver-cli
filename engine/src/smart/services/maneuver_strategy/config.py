@@ -177,6 +177,7 @@ def default_design_maneuver_strategy_payload() -> dict[str, Any]:
             "terminal_lon_tolerance_deg": 0.01,
             "max_global_q_candidates": 12,
             "pulse_raan_margin_deg": 2.5,
+            "close_candidate_propellant_margin_kg": 2.0,
         },
         "hard_constraint_planner": {
             "enabled": True,
@@ -271,6 +272,7 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
             "history_sample_interval_s",
             "terminal_lon_tolerance_deg",
             "pulse_raan_margin_deg",
+            "close_candidate_propellant_margin_kg",
         ),
     }.items():
         for key in keys:
@@ -278,6 +280,9 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
 
     cont_opt_cfg = result["continuous_thrust_optimizer"]
     cont_opt_cfg["pulse_raan_margin_deg"] = max(0.0, float(cont_opt_cfg.get("pulse_raan_margin_deg", 2.5)))
+    cont_opt_cfg["close_candidate_propellant_margin_kg"] = max(
+        0.0, float(cont_opt_cfg.get("close_candidate_propellant_margin_kg", 2.0))
+    )
     cont_opt_cfg["max_global_q_candidates"] = max(
         0,
         int(cont_opt_cfg.get("max_global_q_candidates", defaults["continuous_thrust_optimizer"]["max_global_q_candidates"])),
