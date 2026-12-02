@@ -80,8 +80,13 @@ def _solve_mv4_apogee_burn(
     target_a_km = float(config["target"]["a_km"])
     target_i_deg = float(config["target"]["i_deg"])
     seed_yaw = float(burn4.alpha_deg)
-    center_start_s = max(float(elapsed_pre4_s), float(event4_s) - 0.5 * float(burn4.total_burn_time_min) * 60.0)
-    win = MV4_NEAR_APOGEE_START_WINDOW_MIN
+    seed_offset_min = float(getattr(burn4, "apsis_offset_min", 0.0))
+    center_start_s = max(
+        float(elapsed_pre4_s),
+        float(event4_s) + seed_offset_min * 60.0 - 0.5 * float(burn4.total_burn_time_min) * 60.0,
+    )
+    equatorial_mode = target_i_deg <= 0.1
+    win = 20.0 if equatorial_mode else MV4_NEAR_APOGEE_START_WINDOW_MIN
 
     anchor_s = max(float(elapsed_pre4_s), center_start_s)
     r_anchor, v_anchor = _propagate_state_to_elapsed(config, r_pre4, v_pre4, elapsed_pre4_s, anchor_s)
@@ -123,8 +128,58 @@ def _solve_mv4_apogee_burn(
             float(yaw_deg),
             burn_index=4,
         )
-        cand["mv4_offset_min"] = clamped_off
+        cand["mv4_offset_min"] = seed_offset_min + clamped_off
+        cand["mv4_rel_offset_min"] = clamped_off
         return cand
+
+    if equatorial_mode:
+        # Equatorial GEO (i_target ≈ 0): solve 2D Newton on (offset_min, yaw_deg) driving
+        # specific angular momentum equatorial components (h_x/|h|, h_y/|h|) -> (0, 0).
+        def _h_xy(cand: dict[str, Any]) -> tuple[float, float]:
+            rc = np.asarray(cand["r_cutoff"], dtype=float)
+            vc = np.asarray(cand["v_cutoff"], dtype=float)
+            h = np.cross(rc, vc)
+            hn = max(1.0e-12, float(np.linalg.norm(h)))
+            return float(h[0]) / hn, float(h[1]) / hn
+
+        off_cur, yaw_cur = 0.0, seed_yaw
+        c_cur = _eval_mv4(off_cur, yaw_cur)
+        if c_cur is None:
+            return None
+        best_eq = c_cur
+        max_iters = 6 if refine_start_offset else 3
+        for _ in range(max_iters):
+            if float(best_eq["post_i_deg"]) <= 0.002:
+                break
+            hx0, hy0 = _h_xy(c_cur)
+            d_off = 0.5
+            d_yaw = 0.25
+            c_do = _eval_mv4(off_cur + d_off, yaw_cur)
+            c_dy = _eval_mv4(off_cur, yaw_cur + d_yaw)
+            if c_do is None or c_dy is None:
+                break
+            hxo, hyo = _h_xy(c_do)
+            hxy, hyy = _h_xy(c_dy)
+            j11 = (hxo - hx0) / d_off
+            j21 = (hyo - hy0) / d_off
+            j12 = (hxy - hx0) / d_yaw
+            j22 = (hyy - hy0) / d_yaw
+            det = j11 * j22 - j12 * j21
+            if abs(det) <= 1.0e-14:
+                break
+            step_off = -(j22 * hx0 - j12 * hy0) / det
+            step_yaw = -(-j21 * hx0 + j11 * hy0) / det
+            step_off = max(-8.0, min(8.0, step_off))
+            step_yaw = max(-8.0, min(8.0, step_yaw))
+            next_off = max(-win, min(win, off_cur + step_off))
+            next_yaw = yaw_cur + step_yaw
+            c_next = _eval_mv4(next_off, next_yaw)
+            if c_next is None:
+                break
+            if float(c_next["post_i_deg"]) < float(best_eq["post_i_deg"]):
+                best_eq = c_next
+            off_cur, yaw_cur, c_cur = next_off, next_yaw, c_next
+        return best_eq
 
     def _solve_yaw_for_offset(offset_min: float, yaw_guess: float) -> dict[str, Any] | None:
         y0 = float(yaw_guess)

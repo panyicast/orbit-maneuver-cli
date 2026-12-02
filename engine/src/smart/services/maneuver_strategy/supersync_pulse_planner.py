@@ -127,7 +127,7 @@ def _plan_v51_hard_constrained(
     bounds = _v51_variable_bounds(config, front_count, fixed_rp)
     variable_indices = [index for index in range(1, front_count + 1) if index not in fixed_rp]
 
-    phase_starts_by_q: dict[tuple[int, ...], list[np.ndarray]] = {}
+    phase_starts_by_q: dict[tuple[tuple[int, ...], int], list[np.ndarray]] = {}
     is_user_pattern = str(config["apsis"].get("pattern_mode", "auto")) == "user"
     if is_user_pattern and q_aa_candidates:
         q_aa_to_test = q_aa_candidates[: max(1, int(hard_cfg["prefilter_top_k"]))]
@@ -193,8 +193,9 @@ def _plan_v51_hard_constrained(
         seq_front_alpha_cache: dict[tuple[float, tuple[float, ...], tuple[float, ...], float, int, int], tuple[float, float]] = {}
         seq_apsis_cache: dict[tuple[float, tuple[float, ...], tuple[float, ...], str, int], tuple[float, np.ndarray, np.ndarray]] = {}
         for q_aa, q_ap in q_pairs_to_test:
-            if q_aa in phase_starts_by_q:
-                phase_starts = phase_starts_by_q[q_aa]
+            q_pair_key = (q_aa, int(q_ap))
+            if q_pair_key in phase_starts_by_q:
+                phase_starts = phase_starts_by_q[q_pair_key]
             else:
                 phase_starts = _v51_phase_chain_template_points(
                     search_config,
@@ -206,7 +207,7 @@ def _plan_v51_hard_constrained(
                     q_aa=q_aa,
                     q_ap=int(q_ap),
                 )
-                phase_starts_by_q[q_aa] = phase_starts
+                phase_starts_by_q[q_pair_key] = phase_starts
             search_records.extend(
                 _v51_optimize_sequence(
                     search_config,
@@ -386,11 +387,27 @@ def _v51_phase_chain_template_points(
     win3 = _burn_longitude_window(config, 3, kind="planning")
     win4 = _burn_longitude_window(config, 4, kind="planning")
 
+    mu = float(config["earth"]["mu_km3_s2"])
+    earth_rot_deg_per_min = math.degrees(float(config["earth"]["omega_e_rad_s"]) * 60.0)
+    supersync_cfg = config.get("supersynchronous_transfer", {})
+    if bool(supersync_cfg.get("tail_fixed_enabled", True)) and float(supersync_cfg.get("a_tail_apogee_plus_fixed_km", 0.0)) > 0.0:
+        a4_est = float(supersync_cfg["a_tail_apogee_plus_fixed_km"])
+    else:
+        a4_est = 0.5 * (apogee_radius + target_rp)
+    t4_min = 2.0 * math.pi * math.sqrt(max(1.0, a4_est**3 / mu)) / 60.0
+    target_lon_deg = float(config["target"]["lon_degE"])
+    lon4_ideal = (target_lon_deg - 180.0 + earth_rot_deg_per_min * (float(q_ap) + 0.5) * t4_min) % 360.0
+    if _in_window(lon4_ideal, win4):
+        grid4 = [lon4_ideal] + [val for val in grid4 if abs(_wrap180(val - lon4_ideal)) > 0.5]
+
+    span = max(1.0, target_rp - rp0)
+    pref_rp1 = rp0 + 0.105 * span
+    pref_rp2 = rp0 + 0.229 * span
+    pref_rp3 = rp0 + 0.491 * span
+
     if 1 in fixed_rp:
         rp1_fixed = float(fixed_rp[1])
         a1 = 0.5 * (apogee_radius + rp1_fixed)
-        mu = float(config["earth"]["mu_km3_s2"])
-        earth_rot_deg_per_min = math.degrees(float(config["earth"]["omega_e_rad_s"]) * 60.0)
         period1_min = 2.0 * math.pi * math.sqrt(max(1.0, a1**3 / mu)) / 60.0
         lon2_fixed = (first_lon - earth_rot_deg_per_min * float(q_aa[0]) * period1_min) % 360.0
         lon2_grid = [lon2_fixed]
@@ -398,25 +415,45 @@ def _v51_phase_chain_template_points(
     else:
         lon2_grid = grid2
         rp1_by_lon2 = [
-            _v51_phase_chain_rp_for_step(config, first_lon, lon2, int(q_aa[0]), apogee_radius)
+            _v51_phase_chain_rp_for_step(
+                config,
+                first_lon,
+                lon2,
+                int(q_aa[0]),
+                apogee_radius,
+                preferred_rp_km=pref_rp1,
+            )
             for lon2 in lon2_grid
         ]
 
     rp2_by_lons = [
         [
-            _v51_phase_chain_rp_for_step(config, lon2, lon3, int(q_aa[1]), apogee_radius)
+            _v51_phase_chain_rp_for_step(
+                config,
+                lon2,
+                lon3,
+                int(q_aa[1]),
+                apogee_radius,
+                preferred_rp_km=pref_rp2,
+            )
             for lon3 in grid3
         ]
         for lon2 in lon2_grid
     ]
     rp3_by_lons = [
         [
-            _v51_phase_chain_rp_for_step(config, lon3, lon4, int(q_aa[2]), apogee_radius)
+            _v51_phase_chain_rp_for_step(
+                config,
+                lon3,
+                lon4,
+                int(q_aa[2]),
+                apogee_radius,
+                preferred_rp_km=pref_rp3,
+            )
             for lon4 in grid4
         ]
         for lon3 in grid3
     ]
-    span = max(1.0, target_rp - rp0)
 
     candidates: list[tuple[float, np.ndarray]] = []
     for lon2_index, lon2 in enumerate(lon2_grid):
@@ -456,12 +493,13 @@ def _v51_phase_chain_template_points(
                     continue
                 fractions = [(value - rp0) / span for value in rp_full]
                 fraction_penalty = sum((value - target) ** 2 for value, target in zip(fractions, (0.105, 0.229, 0.491)))
+                terminal_lon_penalty = (_wrap180(lon4 - lon4_ideal) / 45.0) ** 2
                 window_penalty = (
                     _window_distance(lon2, win2) ** 2
                     + _window_distance(lon3, win3) ** 2
                     + _window_distance(lon4, win4) ** 2
                 ) / 1.0e4
-                candidates.append((fraction_penalty + window_penalty, x))
+                candidates.append((fraction_penalty + terminal_lon_penalty + window_penalty, x))
     candidates.sort(key=lambda item: item[0])
     result: list[np.ndarray] = []
     seen: set[tuple[float, ...]] = set()
@@ -1542,7 +1580,7 @@ def _v51_scan_feasible_q_sequences(
     ignore_raan: bool = False,
 ) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
-    phase_starts_by_q: dict[tuple[int, ...], list[np.ndarray]] = {}
+    phase_starts_by_q: dict[tuple[tuple[int, ...], int], list[np.ndarray]] = {}
     shared_front_alpha_cache: dict[tuple[float, tuple[float, ...], tuple[float, ...], float, int, int], tuple[float, float]] = {}
     shared_apsis_cache: dict[tuple[float, tuple[float, ...], tuple[float, ...], str, int], tuple[float, np.ndarray, np.ndarray]] = {}
     seen: set[tuple[int, ...]] = set()
@@ -1567,24 +1605,25 @@ def _v51_scan_feasible_q_sequences(
             q_aa_to_scan = [q_aa for _score, q_aa in q_ranked[:q_scan_limit]]
     sorted_q_ap = sorted(q_ap_candidates, reverse=True)
     for q_aa in q_aa_to_scan:
-        phase_starts = phase_starts_by_q.get(q_aa)
-        if phase_starts is None:
-            phase_starts = _v51_phase_chain_template_points(
-                config,
-                first=first,
-                front_count=front_count,
-                fixed_rp=fixed_rp,
-                variable_indices=variable_indices,
-                bounds=bounds,
-                q_aa=q_aa,
-                q_ap=0,
-            )
-            phase_starts_by_q[q_aa] = phase_starts
-        candidate_starts = phase_starts or starts
         for q_ap in sorted_q_ap:
             key = tuple([*q_aa, int(q_ap)])
             if key in seen:
                 continue
+            q_pair_key = (q_aa, int(q_ap))
+            phase_starts = phase_starts_by_q.get(q_pair_key)
+            if phase_starts is None:
+                phase_starts = _v51_phase_chain_template_points(
+                    config,
+                    first=first,
+                    front_count=front_count,
+                    fixed_rp=fixed_rp,
+                    variable_indices=variable_indices,
+                    bounds=bounds,
+                    q_aa=q_aa,
+                    q_ap=int(q_ap),
+                )
+                phase_starts_by_q[q_pair_key] = phase_starts
+            candidate_starts = phase_starts or starts
             records: list[dict[str, Any]] = []
             if not variable_indices:
                 try:
@@ -1628,7 +1667,7 @@ def _v51_scan_feasible_q_sequences(
                         violations["duration_excess_min"] <= 1.0e-9
                         and violations["raw_window_excess_deg"] <= 1.0e-9
                         and violations["planning_window_excess_deg"] <= 1.0e-9
-                        and violations["terminal_lon_excess_deg"] <= 30.0
+                        and violations["terminal_lon_excess_deg"] <= 180.0
                     ):
                         records.extend(
                             _v51_refine_last_variable_from_best_template(

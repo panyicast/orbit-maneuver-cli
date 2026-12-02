@@ -47,10 +47,12 @@ from .pulse_common import (
     _v51_apogee_to_rp_i,
     _v51_apogee_to_rp_i_failure_message,
     _v51_build_feasible_q_sequences,
+    _v51_burn_lon_grid,
     _v51_feasibility_violations,
     _v51_is_feasible,
     _v51_next_apsis_cached,
     _v51_optimize_front_alpha,
+    _v51_phase_chain_rp_for_step,
     _v51_q_aa_candidates,
     _v51_rank_record,
     _v51_rp_from_x,
@@ -59,6 +61,54 @@ from .pulse_common import (
     _v51_validate_fixed_rp,
     _v51_variable_bounds,
 )
+
+
+def _find_near_apsis_equatorial_node(
+    config: dict[str, Any],
+    r: np.ndarray,
+    v: np.ndarray,
+    elapsed_s: float,
+    *,
+    min_elapsed_s: float,
+    max_offset_min: float = 45.0,
+) -> tuple[float, np.ndarray, np.ndarray] | None:
+    """Locate the equatorial crossing (z = 0) nearest to apogee within ±max_offset_min."""
+    z0 = float(r[2])
+    vz0 = float(v[2])
+    if abs(z0) <= 1.0e-3:
+        return elapsed_s, r, v
+    if abs(vz0) <= 1.0e-9:
+        return None
+    max_dt_s = float(max_offset_min) * 60.0
+    dt_est = max(-max_dt_s, min(max_dt_s, -z0 / vz0))
+    if abs(dt_est) < 5.0:
+        dt_est = -60.0 if z0 * vz0 > 0.0 else 60.0
+
+    def _eval_z(dt_s: float) -> tuple[float, float, np.ndarray, np.ndarray]:
+        t_cand = max(float(min_elapsed_s), float(elapsed_s) + float(dt_s))
+        rr, vv = _propagate_state_to_elapsed(config, r, v, elapsed_s, t_cand)
+        return float(rr[2]), t_cand, rr, vv
+
+    dt_a, za = 0.0, z0
+    dt_b = dt_est
+    zb, t_b, r_b, v_b = _eval_z(dt_b)
+    if abs(zb) <= 1.0e-3:
+        return t_b, r_b, v_b
+    for _ in range(8):
+        if abs(zb - za) <= 1.0e-12:
+            break
+        dt_c = dt_b - zb * (dt_b - dt_a) / (zb - za)
+        dt_c = max(-max_dt_s, min(max_dt_s, dt_c))
+        if abs(dt_c - dt_b) <= 0.05:
+            break
+        zc, t_c, r_c, v_c = _eval_z(dt_c)
+        dt_a, za = dt_b, zb
+        dt_b, zb, t_b, r_b, v_b = dt_c, zc, t_c, r_c, v_c
+        if abs(zb) <= 1.0e-3:
+            break
+    if abs(zb) < abs(z0) and abs(zb) <= 2.0:
+        return t_b, r_b, v_b
+    return None
 
 
 def _standard_4burn_simulate_candidate(
@@ -195,12 +245,32 @@ def _standard_4burn_simulate_candidate(
         lon_deg = _longitude_deg(config, r, elapsed_s)
 
     # MV4: Terminal apogee burn -> circularize at target a_km and close target i_deg
-    term = _v51_apogee_to_fixed_a_i(config, r, v, a_target, i_target)
+    # If target inclination is below geocentric latitude at exact apogee (e.g., equatorial GEO i=0
+    # after J2 apsidal drift), shift MV4 to the nearby equatorial node so i_target is reachable.
+    mv4_offset_min = _burn_offset(4)
+    r_norm4 = float(np.linalg.norm(r))
+    lat4_abs_deg = abs(math.degrees(math.asin(float(np.clip(r[2] / max(r_norm4, 1.0e-9), -1.0, 1.0)))))
+    if i_target < lat4_abs_deg - 1.0e-4 and abs(mv4_offset_min) <= 1.0e-9:
+        node_state = _find_near_apsis_equatorial_node(
+            config,
+            r,
+            v,
+            elapsed_s,
+            min_elapsed_s=burns[-1].elapsed_min * 60.0 + 60.0,
+            max_offset_min=45.0,
+        )
+        if node_state is not None:
+            node_elapsed_s, node_r, node_v = node_state
+            mv4_offset_min = (node_elapsed_s - elapsed_s) / 60.0
+            elapsed_s, r, v = node_elapsed_s, node_r, node_v
+            lon_deg = _longitude_deg(config, r, elapsed_s)
+
+    term = _v51_apogee_to_fixed_a_i(config, r, v, a_target, i_target, allow_min_i_clamp=True)
     if term is None:
         return {"success": False, "reason": "MV4 terminal apogee solve infeasible", "q_aa": q_aa, "q_ap": 0}
     dv4 = float(term["dv_mps"])
     alpha4 = float(term["alpha_deg"])
-    v_post4 = np.asarray(term["v_post"], dtype=float) if "v_post" in term else (v + (dv4 / 1000.0) * _local_horizontal_direction(r, alpha4))
+    v_post4 = np.asarray(term["v_plus"], dtype=float) if "v_plus" in term else (v + (dv4 / 1000.0) * _local_horizontal_direction(r, alpha4))
     a4, e4, i4, raan4, *_ = _rv_to_coe(r, v_post4, mu=mu)
     bt4 = _burn_time_for_delta_v(config, mass_kg, dv4)
     burn_time4 = float(bt4['total_burn_time_min'])
@@ -238,7 +308,7 @@ def _standard_4burn_simulate_candidate(
             post_mass_kg=post_mass4,
             semi_major_axis_control_km=a4 - a_cur,
             post_raan_deg=math.degrees(raan4) % 360.0,
-            apsis_offset_min=_burn_offset(4),
+            apsis_offset_min=mv4_offset_min,
         )
     )
 
@@ -297,6 +367,131 @@ def _standard_4burn_simulate_candidate(
     }
 
 
+def _standard_4burn_phase_chain_starts(
+    config: dict[str, Any],
+    *,
+    first: tuple[float, np.ndarray, np.ndarray, float],
+    fixed_rp: dict[int, float],
+    variable_indices: list[int],
+    bounds: list[tuple[float, float]],
+    q_aa: tuple[int, ...],
+    limit: int = 3,
+) -> list[np.ndarray]:
+    """Analytically generate balanced [rp1, rp2, rp3] seeds landing MV2/MV3 inside their
+    longitude windows and MV4 near target.lon_degE."""
+    if len(q_aa) != 3 or not variable_indices:
+        return []
+    _elapsed, first_r, _first_v, first_lon = first
+    apogee_radius = float(np.linalg.norm(first_r))
+    rp0 = float(config["initial"]["a_km"]) * (1.0 - float(config["initial"]["e"]))
+    target_rp = float(config["target"]["a_km"]) * (1.0 - float(config["target"]["e"]))
+    span = max(1.0, target_rp - rp0)
+    pref_fracs = (0.10, 0.28, 0.56)
+    pref_rp = [rp0 + f * span for f in pref_fracs]
+    duration_limit = float(config["burn_limit"]["max_total_burn_time_min"])
+    m0_kg = float(config["initial"]["m0_kg"])
+    i0_deg = float(config["initial"]["i_deg"])
+    i_tgt_deg = float(config["target"]["i_deg"])
+    di_per_burn_rad = math.radians(abs(i0_deg - i_tgt_deg) / 4.0)
+
+    def _est_burn_durations_ok(rp1_v: float, rp2_v: float, rp3_v: float) -> tuple[float, float]:
+        """Fast vis-viva + Tsiolkovsky duration estimate for 4 apogee burns."""
+        rps = (rp0, rp1_v, rp2_v, rp3_v, target_rp)
+        m_cur = m0_kg
+        max_dur = 0.0
+        excess = 0.0
+        for k in range(4):
+            a_pre = 0.5 * (apogee_radius + rps[k])
+            a_post = 0.5 * (apogee_radius + rps[k + 1])
+            v_pre = math.sqrt(max(1.0e-9, mu * (2.0 / apogee_radius - 1.0 / a_pre)))
+            v_post = math.sqrt(max(1.0e-9, mu * (2.0 / apogee_radius - 1.0 / a_post)))
+            dv_mps = math.sqrt(max(0.0, v_pre * v_pre + v_post * v_post - 2.0 * v_pre * v_post * math.cos(di_per_burn_rad))) * 1000.0
+            bt = _burn_time_for_delta_v(config, m_cur, dv_mps)
+            dur = float(bt["total_burn_time_min"])
+            m_cur = max(1.0, m_cur - float(bt["propellant_kg"]))
+            if dur > max_dur:
+                max_dur = dur
+            if dur > duration_limit - 3.0:
+                excess += (dur - (duration_limit - 3.0)) ** 2
+        return max_dur, excess
+
+    grid2 = _v51_burn_lon_grid(config, 2, 17)
+    grid3 = _v51_burn_lon_grid(config, 3, 17)
+    win2 = _burn_longitude_window(config, 2, kind="planning")
+    win3 = _burn_longitude_window(config, 3, kind="planning")
+    target_lon = float(config["target"]["lon_degE"]) % 360.0
+
+    mu = float(config["earth"]["mu_km3_s2"])
+    earth_rot_deg_per_min = math.degrees(float(config["earth"]["omega_e_rad_s"]) * 60.0)
+    if 1 in fixed_rp:
+        rp1_fixed = float(fixed_rp[1])
+        a1 = 0.5 * (apogee_radius + rp1_fixed)
+        t1_min = 2.0 * math.pi * math.sqrt(max(1.0, a1**3 / mu)) / 60.0
+        lon2_grid = [(first_lon - earth_rot_deg_per_min * float(q_aa[0]) * t1_min) % 360.0]
+        rp1_by_lon2: list[float | None] = [rp1_fixed]
+    else:
+        lon2_grid = grid2
+        rp1_by_lon2 = [
+            _v51_phase_chain_rp_for_step(
+                config, first_lon, lon2, int(q_aa[0]), apogee_radius, preferred_rp_km=pref_rp[0]
+            )
+            for lon2 in lon2_grid
+        ]
+
+    rp2_by_lons = [
+        [
+            _v51_phase_chain_rp_for_step(
+                config, lon2, lon3, int(q_aa[1]), apogee_radius, preferred_rp_km=pref_rp[1]
+            )
+            for lon3 in grid3
+        ]
+        for lon2 in lon2_grid
+    ]
+    rp3_by_lon3 = [
+        _v51_phase_chain_rp_for_step(
+            config, lon3, target_lon, int(q_aa[2]), apogee_radius, preferred_rp_km=pref_rp[2]
+        )
+        for lon3 in grid3
+    ]
+
+    scored: list[tuple[float, np.ndarray]] = []
+    for i2, lon2 in enumerate(lon2_grid):
+        rp1 = rp1_by_lon2[i2]
+        if rp1 is None:
+            continue
+        for i3, lon3 in enumerate(grid3):
+            rp2 = rp2_by_lons[i2][i3]
+            rp3 = rp3_by_lon3[i3]
+            if rp2 is None or rp3 is None:
+                continue
+            full = [rp1, rp2, rp3]
+            for idx_fix, val_fix in fixed_rp.items():
+                full[idx_fix - 1] = val_fix
+            if not (rp0 + 100.0 < full[0] < full[1] - 200.0 and full[1] < full[2] - 200.0 and full[2] < target_rp - 200.0):
+                continue
+            x = np.asarray([full[idx - 1] for idx in variable_indices], dtype=float)
+            if any(float(val) < lo - 1.0e-6 or float(val) > hi + 1.0e-6 for val, (lo, hi) in zip(x, bounds)):
+                continue
+            fracs = [(val - rp0) / span for val in full]
+            frac_pen = sum((val - tgt) ** 2 for val, tgt in zip(fracs, pref_fracs))
+            _est_max_dur, dur_pen = _est_burn_durations_ok(full[0], full[1], full[2])
+            win_pen = (_window_distance(lon2, win2) ** 2 + _window_distance(lon3, win3) ** 2) / 1.0e4
+            scored.append((10.0 * dur_pen + frac_pen + win_pen, x))
+
+    scored.sort(key=lambda item: item[0])
+    out: list[np.ndarray] = []
+    seen: set[tuple[int, ...]] = set()
+    for _sc, x in scored:
+        key = tuple(int(round(float(v) / 250.0)) for v in x)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(x)
+        if len(out) >= limit:
+            break
+    return out
+
+
 def _standard_4burn_optimize_sequence(
     config: dict[str, Any],
     *,
@@ -327,7 +522,17 @@ def _standard_4burn_optimize_sequence(
         records.append(rec)
         return records
 
-    for x0 in starts:
+    phase_starts = _standard_4burn_phase_chain_starts(
+        config,
+        first=first,
+        fixed_rp=fixed_rp,
+        variable_indices=variable_indices,
+        bounds=bounds,
+        q_aa=q_aa,
+        limit=3,
+    )
+    eval_starts = phase_starts + list(starts[:2]) if phase_starts else list(starts)
+    for x0 in eval_starts:
         rec = _standard_4burn_simulate_candidate(
             config,
             first=first,

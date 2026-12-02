@@ -156,6 +156,8 @@ def _v51_template_points(
 def _v51_burn_lon_grid(config: dict[str, Any], burn_index: int, count: int = 25) -> list[float]:
     if _has_per_burn_longitude_window(config, burn_index):
         win = _burn_longitude_window(config, burn_index, kind="planning")
+        if float(win[1]) - float(win[0]) >= 360.0 - 1.0e-9:
+            return [float(value) for value in np.linspace(0.0, 360.0, count, endpoint=False)]
         start = float(win[0]) % 360.0
         end = float(win[1]) % 360.0
         if start <= end:
@@ -163,6 +165,8 @@ def _v51_burn_lon_grid(config: dict[str, Any], burn_index: int, count: int = 25)
         span = (end - start) % 360.0
         return [float((start + span * frac) % 360.0) for frac in np.linspace(0.0, 1.0, count)]
     planning_low, planning_high = _number_pair(config["longitude"]["planning_window_degE"], [45.0, 175.0])
+    if planning_high - planning_low >= 360.0 - 1.0e-9:
+        return [float(value) for value in np.linspace(0.0, 360.0, count, endpoint=False)]
     finite_low, finite_high = _number_pair(config["longitude"]["finite_margin_window_degE"], [50.0, 170.0])
     return [min(max(float(value), planning_low), planning_high) for value in np.linspace(finite_low, finite_high, count)]
 
@@ -173,6 +177,8 @@ def _v51_phase_chain_rp_for_step(
     lon_to_deg: float,
     q: int,
     apogee_radius_km: float,
+    *,
+    preferred_rp_km: float | None = None,
 ) -> float | None:
     if q <= 0:
         return None
@@ -188,7 +194,12 @@ def _v51_phase_chain_rp_for_step(
         a_km = (float(config["earth"]["mu_km3_s2"]) * (period_min * 60.0 / (2.0 * math.pi)) ** 2) ** (1.0 / 3.0)
         rp_km = 2.0 * a_km - apogee_radius_km
         if rp0 + 1.0 < rp_km < target_rp - 1.0:
-            if best is None or rp_km < best:
+            if best is None:
+                best = rp_km
+            elif preferred_rp_km is not None:
+                if abs(rp_km - preferred_rp_km) < abs(best - preferred_rp_km):
+                    best = rp_km
+            elif rp_km < best:
                 best = rp_km
     return best
 
@@ -213,6 +224,8 @@ def _v51_apogee_to_rp_i(
     v: np.ndarray,
     rp_target_km: float,
     i_target_deg: float,
+    *,
+    allow_min_i_clamp: bool = False,
 ) -> dict[str, Any] | None:
     radius = float(np.linalg.norm(r))
     if rp_target_km >= radius:
@@ -223,7 +236,7 @@ def _v51_apogee_to_rp_i(
     if cos_delta <= 1.0e-12:
         return None
     cos_beta = math.cos(math.radians(i_target_deg)) / cos_delta
-    if abs(cos_beta) > 1.0 + 1.0e-12:
+    if not allow_min_i_clamp and abs(cos_beta) > 1.0 + 1.0e-12:
         return None
     cos_beta = float(np.clip(cos_beta, -1.0, 1.0))
     beta_abs = math.acos(cos_beta)
@@ -373,7 +386,14 @@ def _v51_optimize_front_alpha(
                 int(q_next),
                 apsis_cache,
             )
-            rem = _v51_apogee_to_rp_i(config, next_r, next_v, float(config["target"]["a_km"]), float(config["target"]["i_deg"]))
+            rem = _v51_apogee_to_rp_i(
+                config,
+                next_r,
+                next_v,
+                float(config["target"]["a_km"]),
+                float(config["target"]["i_deg"]),
+                allow_min_i_clamp=True,
+            )
             window_excess = _window_distance(_longitude_deg(config, next_r, next_elapsed), planning_window)
             value = dv_mps + (float(rem["dv_mps"]) if rem else 1.0e7) + 1000.0 * window_excess * window_excess
         eval_cache[alpha_key] = float(value)
@@ -381,6 +401,11 @@ def _v51_optimize_front_alpha(
 
     template = config["alpha"].get("initial_template_deg", [])
     seed = float(template[int(burn_index) - 1]) if isinstance(template, list) and len(template) >= int(burn_index) else 0.5 * (low + high)
+    delta_i_total = abs(float(config["initial"]["i_deg"]) - float(config["target"]["i_deg"]))
+    if delta_i_total > 12.0 or float(config["target"]["i_deg"]) <= 0.5:
+        # Smooth multi-burn inclination sharing seed (avoids greedy 40-deg spike on MV1)
+        balanced_seed = min(24.0, max(12.0, 1.3 * delta_i_total))
+        seed = max(seed, balanced_seed)
     values = [seed - 5.0, seed, seed + 5.0]
     if bool(config.get("_expanded_front_alpha_search", False)):
         values.extend(float(value) for value in np.arange(low, high + 2.5, 5.0))
@@ -410,6 +435,8 @@ def _v51_apogee_to_fixed_a_i(
     v: np.ndarray,
     target_a_km: float,
     i_target_deg: float,
+    *,
+    allow_min_i_clamp: bool = False,
 ) -> dict[str, Any] | None:
     radius = float(np.linalg.norm(r))
     target_a_km = float(target_a_km)
@@ -421,7 +448,7 @@ def _v51_apogee_to_fixed_a_i(
     if cos_delta <= 1.0e-12:
         return None
     cos_beta = math.cos(math.radians(i_target_deg)) / cos_delta
-    if abs(cos_beta) > 1.0 + 1.0e-12:
+    if not allow_min_i_clamp and abs(cos_beta) > 1.0 + 1.0e-12:
         return None
     cos_beta = float(np.clip(cos_beta, -1.0, 1.0))
     beta_abs = math.acos(cos_beta)
