@@ -91,6 +91,7 @@ class ContinuousThrustOptimizationResult:
     selected_q_sequence: list[int] = field(default_factory=list)
     optimization_scope: str = "single_q"
     q_sequence_evaluations: list[dict[str, Any]] = field(default_factory=list)
+    mission_mode: str = ""
 
 
 def design_maneuver_result_to_payload(result: DesignManeuverResult) -> dict[str, Any]:
@@ -137,6 +138,7 @@ def continuous_thrust_result_to_payload(result: ContinuousThrustOptimizationResu
         "selected_q_sequence": [int(v) for v in result.selected_q_sequence],
         "optimization_scope": str(result.optimization_scope or "single_q"),
         "q_sequence_evaluations": [dict(item) for item in result.q_sequence_evaluations],
+        "mission_mode": str(result.mission_mode or ""),
     }
     if result.burn_states:
         serialized_states: dict[str, dict[str, Any]] = {}
@@ -215,4 +217,5 @@ def continuous_thrust_result_from_payload(payload: dict[str, Any] | None) -> Con
         selected_q_sequence=selected_q,
         optimization_scope=str(payload.get("optimization_scope") or "single_q"),
         q_sequence_evaluations=q_evals,
+        mission_mode=str(payload.get("mission_mode") or ""),
     )

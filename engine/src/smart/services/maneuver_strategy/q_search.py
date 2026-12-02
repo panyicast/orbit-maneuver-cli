@@ -8,7 +8,15 @@ from typing import Any
 import numpy as np
 
 from smart.logging import get_logger
-from .config import _classify_orbit, _first_post_a_control_km, normalize_design_maneuver_strategy_payload
+from .config import (
+    MISSION_MODE_STANDARD_4BURN,
+    _classify_orbit,
+    _first_post_a_control_km,
+    apply_mission_mode_override,
+    normalize_design_maneuver_strategy_payload,
+    resolve_mission_mode,
+)
+from .standard_pulse_planner import find_standard_4burn_feasible_q_sequences
 from .constraints import pulse_raan_eligibility_margin_deg
 from .phase_planner import _estimate_design_single_burn_dv, _estimate_tail_delta_v, _estimate_total_delta_v, _recommend_count, plan_design_maneuver_strategy
 from .propagator import _find_initial_burn_event, _initial_state_km, _rv_to_coe
@@ -20,8 +28,15 @@ def find_feasible_q_sequences(
     payload: dict[str, Any] | None,
     *,
     include_burns: bool = False,
+    mission_mode: str | None = None,
 ) -> list[dict[str, Any]]:
-    source_config = copy.deepcopy(normalize_design_maneuver_strategy_payload(payload))
+    source_config = copy.deepcopy(apply_mission_mode_override(payload, mission_mode))
+    resolved_mode = resolve_mission_mode(source_config, mission_mode=mission_mode)
+    if resolved_mode == MISSION_MODE_STANDARD_4BURN:
+        return find_standard_4burn_feasible_q_sequences(
+            source_config,
+            include_burns=include_burns,
+        )
     fast_candidates = _find_feasible_q_sequences_two_body(source_config)
     return _j2_validate_q_sequence_candidates(
         source_config,

@@ -40,7 +40,9 @@ import scipy  # noqa: E402
 
 from smart.services.design_maneuver_strategy import (  # noqa: E402
     ContinuousThrustOptimizationResult,
+    apply_mission_mode_override,
     apply_user_q_sequence_override,
+    resolve_mission_mode,
     continuous_thrust_result_from_payload,
     continuous_thrust_result_to_maneuver_strategy_payload,
     continuous_thrust_result_to_payload,
@@ -177,26 +179,39 @@ def _handle_defaults(_payload: dict[str, Any]) -> dict[str, Any]:
             if fp.is_file():
                 f4[key] = json.loads(fp.read_text(encoding="utf-8"))
         data["f4_preset"] = f4
+        gto4a_dir = preset_dir.parent / "GTO4A"
+        if gto4a_dir.is_dir():
+            gto4a_fp = gto4a_dir / "design_maneuver_strategy.json"
+            if gto4a_fp.is_file():
+                data["gto4a_preset"] = {
+                    "design_maneuver_strategy": json.loads(gto4a_fp.read_text(encoding="utf-8")),
+                }
     return data
 
 
 def _handle_q_sequences(payload: dict[str, Any]) -> dict[str, Any]:
-    config = normalize_design_maneuver_strategy_payload(payload.get("config"))
-    _emit_progress(1, 3, "正在筛选可行 q 序列...")
-    sequences = find_feasible_q_sequences(config)
+    mission_mode = payload.get("mission_mode")
+    config = apply_mission_mode_override(payload.get("config"), mission_mode)
+    resolved_mode = resolve_mission_mode(config, mission_mode=mission_mode)
+    _emit_progress(1, 3, f"正在筛选可行 q 序列（{resolved_mode}）...")
+    sequences = find_feasible_q_sequences(config, mission_mode=resolved_mode)
     _emit_progress(3, 3, f"筛选完成，共 {len(sequences)} 个候选序列")
-    return {"sequences": sequences}
+    return {"sequences": sequences, "mission_mode": resolved_mode}
 
 
 def _handle_maneuver_plan(payload: dict[str, Any]) -> dict[str, Any]:
-    config = normalize_design_maneuver_strategy_payload(payload.get("config"))
+    mission_mode = payload.get("mission_mode")
+    config = apply_mission_mode_override(payload.get("config"), mission_mode)
+    resolved_mode = resolve_mission_mode(config, mission_mode=mission_mode)
     if payload.get("q_sequence") not in (None, "", []):
-        config = apply_user_q_sequence_override(config, payload["q_sequence"])
+        config = apply_user_q_sequence_override(config, payload["q_sequence"], mission_mode=resolved_mode)
     feasibility_only = bool(payload.get("feasibility_only", False))
-    _emit_progress(1, 3, "正在执行 V5.1 脉冲变轨策略规划...")
-    result = plan_design_maneuver_strategy(config, feasibility_only=feasibility_only)
+    _emit_progress(1, 3, f"正在执行脉冲变轨策略规划（{resolved_mode}）...")
+    result = plan_design_maneuver_strategy(config, feasibility_only=feasibility_only, mission_mode=resolved_mode)
     _emit_progress(3, 3, f"脉冲规划完成（{len(result.burns)} 次变轨）")
-    return design_maneuver_result_to_payload(result)
+    out = design_maneuver_result_to_payload(result)
+    out["mission_mode"] = resolved_mode
+    return out
 
 
 def _compute_vnc_thrust_vector(r_km: np.ndarray, v_km_s: np.ndarray, yaw_deg: float) -> list[float]:
@@ -331,6 +346,7 @@ def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
     q_sequence = payload.get("q_sequence")
     optimize_mode = str(payload.get("optimize_mode") or "auto")
     max_candidates = payload.get("max_candidates")
+    mission_mode = payload.get("mission_mode")
 
     base_plan = None
     if payload.get("plan_result"):
@@ -344,13 +360,16 @@ def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         config = normalize_design_maneuver_strategy_payload(payload.get("config"))
 
-    _emit_progress(2, 5, "正在执行连续推力变轨策略优化...")
+    config = apply_mission_mode_override(config, mission_mode)
+    resolved_mode = resolve_mission_mode(config, mission_mode=mission_mode)
+    _emit_progress(2, 5, f"正在执行连续推力变轨策略优化（{resolved_mode}）...")
     plan_result, opt_result = optimize_continuous_thrust_strategy(
         config,
         q_sequence=q_sequence,
         plan_result=base_plan,
         optimize_mode=optimize_mode,
         max_candidates=max_candidates,
+        mission_mode=resolved_mode,
         progress_callback=_emit_progress,
     )
     config = normalize_design_maneuver_strategy_payload(plan_result.config)
@@ -393,6 +412,7 @@ def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
         "selected_q_sequence": [int(v) for v in opt_result.selected_q_sequence],
         "optimization_scope": str(opt_result.optimization_scope),
         "q_sequence_evaluations": [dict(item) for item in opt_result.q_sequence_evaluations],
+        "mission_mode": str(opt_result.mission_mode or resolved_mode),
         "maneuver_strategy": strategy_payload,
         "initial_raan_deg": initial_raan_deg,
         "astrogator_burns": astrogator_burns,

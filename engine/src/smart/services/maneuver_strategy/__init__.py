@@ -3,7 +3,13 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from .config import (
+    MISSION_MODE_AUTO,
+    MISSION_MODE_STANDARD_4BURN,
+    MISSION_MODE_SUPERSYNC_5BURN,
+    apply_mission_mode_override,
     apply_user_q_sequence_override,
+    normalize_mission_mode,
+    resolve_mission_mode,
     config_from_orbital_elements,
     default_design_maneuver_strategy_payload,
     normalize_design_maneuver_strategy_payload,
@@ -79,7 +85,13 @@ __all__ = [
     "MU_EARTH_KM3_S2",
     "OMEGA_EARTH_RAD_S",
     "R_EARTH_KM",
+    "MISSION_MODE_AUTO",
+    "MISSION_MODE_STANDARD_4BURN",
+    "MISSION_MODE_SUPERSYNC_5BURN",
+    "apply_mission_mode_override",
     "apply_user_q_sequence_override",
+    "normalize_mission_mode",
+    "resolve_mission_mode",
     "config_from_orbital_elements",
     "continuous_candidate_rank_key",
     "continuous_terminal_lon_tolerance_deg",

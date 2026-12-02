@@ -12,6 +12,7 @@ def default_design_maneuver_strategy_payload() -> dict[str, Any]:
     return {
         "planner": {
             "version": "V5.1_hard_constrained_phase_search",
+            "mission_mode": "auto",
             "auto_recommend_count": True,
             "maneuver_count_user": 0,
             "force_user_count": True,
@@ -178,6 +179,7 @@ def default_design_maneuver_strategy_payload() -> dict[str, Any]:
             "max_global_q_candidates": 12,
             "pulse_raan_margin_deg": 2.5,
             "close_candidate_propellant_margin_kg": 2.0,
+            "standard_terminal_e_tolerance": 5.0e-3,
         },
         "hard_constraint_planner": {
             "enabled": True,
@@ -216,6 +218,7 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
     result["planner"]["auto_recommend_count"] = bool(result["planner"].get("auto_recommend_count", True))
     result["planner"]["force_user_count"] = bool(result["planner"].get("force_user_count", True))
     result["planner"]["maneuver_count_user"] = max(0, int(result["planner"].get("maneuver_count_user", 0)))
+    result["planner"]["mission_mode"] = normalize_mission_mode(result["planner"].get("mission_mode", "auto"))
     result["initial"]["t0_epoch"] = format_utc(str(result["initial"].get("t0_epoch") or utc_now_iso_z()))
     result["initial"]["state_input_type"] = str(result["initial"].get("state_input_type", "keplerian"))
 
@@ -273,15 +276,28 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
             "terminal_lon_tolerance_deg",
             "pulse_raan_margin_deg",
             "close_candidate_propellant_margin_kg",
+            "standard_terminal_e_tolerance",
         ),
     }.items():
         for key in keys:
             result[section][key] = float(result[section].get(key, defaults[section][key]))
 
     cont_opt_cfg = result["continuous_thrust_optimizer"]
+    source_cont_cfg = source.get("continuous_thrust_optimizer") if isinstance(source, dict) else None
+    if (
+        isinstance(source_cont_cfg, dict)
+        and "close_candidate_propellant_margin_kg" not in source_cont_cfg
+        and source_cont_cfg.get("global_top_k_refine_margin_kg") is not None
+    ):
+        cont_opt_cfg["close_candidate_propellant_margin_kg"] = float(
+            source_cont_cfg["global_top_k_refine_margin_kg"]
+        )
     cont_opt_cfg["pulse_raan_margin_deg"] = max(0.0, float(cont_opt_cfg.get("pulse_raan_margin_deg", 2.5)))
     cont_opt_cfg["close_candidate_propellant_margin_kg"] = max(
         0.0, float(cont_opt_cfg.get("close_candidate_propellant_margin_kg", 2.0))
+    )
+    cont_opt_cfg["standard_terminal_e_tolerance"] = max(
+        1.0e-5, float(cont_opt_cfg.get("standard_terminal_e_tolerance", 5.0e-3))
     )
     cont_opt_cfg["max_global_q_candidates"] = max(
         0,
@@ -687,18 +703,106 @@ def parse_q_sequence(q_sequence: Any) -> list[int]:
     return values
 
 
+MISSION_MODE_AUTO = "auto"
+MISSION_MODE_SUPERSYNC_5BURN = "supersync_5burn"
+MISSION_MODE_STANDARD_4BURN = "standard_4burn"
+_MISSION_MODE_ALIASES = {
+    "": MISSION_MODE_AUTO,
+    "auto": MISSION_MODE_AUTO,
+    "supersync_5burn": MISSION_MODE_SUPERSYNC_5BURN,
+    "supersync": MISSION_MODE_SUPERSYNC_5BURN,
+    "supersynchronous": MISSION_MODE_SUPERSYNC_5BURN,
+    "supersynchronous_transfer": MISSION_MODE_SUPERSYNC_5BURN,
+    "4a1p": MISSION_MODE_SUPERSYNC_5BURN,
+    "5burn": MISSION_MODE_SUPERSYNC_5BURN,
+    "standard_4burn": MISSION_MODE_STANDARD_4BURN,
+    "standard": MISSION_MODE_STANDARD_4BURN,
+    "standard_transfer": MISSION_MODE_STANDARD_4BURN,
+    "4a": MISSION_MODE_STANDARD_4BURN,
+    "4burn": MISSION_MODE_STANDARD_4BURN,
+}
+
+
+def normalize_mission_mode(mode: Any) -> str:
+    raw = str(mode or "auto").strip().lower()
+    if raw in _MISSION_MODE_ALIASES:
+        return _MISSION_MODE_ALIASES[raw]
+    raise ValueError(
+        f"不支持的 mission_mode: {mode!r}（仅支持 'auto'、'supersync_5burn'、'standard_4burn'）"
+    )
+
+
+def resolve_mission_mode(
+    config: dict[str, Any] | None,
+    *,
+    mission_mode: str | None = None,
+) -> str:
+    """Resolve concrete mission mode ('supersync_5burn' or 'standard_4burn').
+
+    Priority: explicit ``mission_mode`` arg > ``config['planner']['mission_mode']`` >
+    auto classification from initial apogee radius vs target semi-major axis.
+    """
+    cfg = normalize_design_maneuver_strategy_payload(config)
+    if mission_mode not in (None, ""):
+        explicit = normalize_mission_mode(mission_mode)
+        if explicit != MISSION_MODE_AUTO:
+            return explicit
+    configured = normalize_mission_mode(cfg["planner"].get("mission_mode", "auto"))
+    if configured != MISSION_MODE_AUTO:
+        return configured
+    initial = cfg["initial"]
+    r_a0 = float(initial["a_km"]) * (1.0 + float(initial["e"]))
+    a_target = float(cfg["target"]["a_km"])
+    orbit_type = _classify_orbit(cfg, r_a0, a_target)
+    if orbit_type == "standard_transfer":
+        return MISSION_MODE_STANDARD_4BURN
+    return MISSION_MODE_SUPERSYNC_5BURN
+
+
+def apply_mission_mode_override(
+    config: dict[str, Any] | None,
+    mission_mode: str | None,
+) -> dict[str, Any]:
+    updated = copy.deepcopy(normalize_design_maneuver_strategy_payload(config))
+    if mission_mode not in (None, ""):
+        updated["planner"]["mission_mode"] = normalize_mission_mode(mission_mode)
+    return normalize_design_maneuver_strategy_payload(updated)
+
+
 def apply_user_q_sequence_override(
     config: dict[str, Any] | None,
     q_sequence: Any,
+    *,
+    mission_mode: str | None = None,
 ) -> dict[str, Any]:
     """Return a normalized copy of ``config`` pinned to the given ``q_sequence``."""
     parsed = parse_q_sequence(q_sequence)
-    if len(parsed) < 2:
-        raise ValueError(f"q_sequence 至少需要 2 个元素（例如 [3, 3, 2, 0]），实际收到: {q_sequence!r}")
+    updated = apply_mission_mode_override(config, mission_mode)
+    resolved_mode = resolve_mission_mode(updated, mission_mode=mission_mode)
+
+    if resolved_mode == MISSION_MODE_STANDARD_4BURN:
+        if len(parsed) != 3:
+            raise ValueError(
+                f"标准转移 4 次远地点（standard_4burn）的 q_sequence 必须包含 3 个元素（例如 [3, 3, 2]），实际收到: {q_sequence!r}"
+            )
+        q_aa = [max(1, int(v)) for v in parsed]
+        updated["apsis"]["pattern_mode"] = "user"
+        updated["apsis"]["pattern_user"] = "A,A,A,A"
+        updated["apsis"]["q_sequence_user"] = list(q_aa)
+        updated["hard_constraint_planner"]["q_AA_user"] = list(q_aa)
+        updated["hard_constraint_planner"]["q_AP_user"] = None
+        updated["maneuver_count"]["user"] = 4
+        updated["planner"]["maneuver_count_user"] = 4
+        return normalize_design_maneuver_strategy_payload(updated)
+
+    if len(parsed) != 4:
+        raise ValueError(
+            f"超同步 5 次变轨（supersync_5burn）的 q_sequence 必须包含 4 个元素（例如 [3, 3, 2, 0]），实际收到: {q_sequence!r}"
+        )
     q_aa = [max(1, int(v)) for v in parsed[:-1]]
     q_ap = max(0, int(parsed[-1]))
-    updated = copy.deepcopy(normalize_design_maneuver_strategy_payload(config))
     updated["apsis"]["pattern_mode"] = "user"
+    updated["apsis"]["pattern_user"] = "A,A,A,A,P"
     updated["apsis"]["q_sequence_user"] = list(q_aa)
     updated["hard_constraint_planner"]["q_AA_user"] = list(q_aa)
     updated["hard_constraint_planner"]["q_AP_user"] = int(q_ap)

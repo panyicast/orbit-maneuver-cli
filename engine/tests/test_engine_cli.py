@@ -730,3 +730,114 @@ def test_continuous_thrust_user_specified_q_sequence_optimal(tmp_path: Path) -> 
 
     assert prop_by_q[(3, 3, 2, 0)] > 0.0
     assert prop_by_q[(3, 3, 3, 0)] > 0.0
+
+
+def test_mission_mode_routing_and_q_length_validation() -> None:
+    from smart.services.maneuver_strategy.config import (
+        MISSION_MODE_STANDARD_4BURN,
+        MISSION_MODE_SUPERSYNC_5BURN,
+        apply_user_q_sequence_override,
+        resolve_mission_mode,
+    )
+
+    f4_cfg = json.loads((PRESETS_F4 / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+    gto4a_cfg = json.loads((PRESETS_F4.parent / "GTO4A" / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+
+    f4_auto = json.loads(json.dumps(f4_cfg))
+    f4_auto["planner"]["mission_mode"] = "auto"
+    assert resolve_mission_mode(f4_auto) == MISSION_MODE_SUPERSYNC_5BURN
+
+    gto_auto = json.loads(json.dumps(gto4a_cfg))
+    gto_auto["planner"]["mission_mode"] = "auto"
+    assert resolve_mission_mode(gto_auto) == MISSION_MODE_STANDARD_4BURN
+
+    # Explicit override beats auto classification
+    assert resolve_mission_mode(f4_auto, mission_mode="standard_4burn") == MISSION_MODE_STANDARD_4BURN
+    assert resolve_mission_mode(gto_auto, mission_mode="supersync_5burn") == MISSION_MODE_SUPERSYNC_5BURN
+
+    # q_sequence length validation per mission mode
+    with pytest.raises(ValueError):
+        apply_user_q_sequence_override(gto4a_cfg, [3, 3, 2, 0], mission_mode="standard_4burn")
+    with pytest.raises(ValueError):
+        apply_user_q_sequence_override(f4_cfg, [3, 3, 2], mission_mode="supersync_5burn")
+
+
+def test_standard_4burn_pulse_all_q_sequences() -> None:
+    gto4a_cfg = json.loads((PRESETS_F4.parent / "GTO4A" / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+
+    plan_res = engine_cli.dispatch_request({"command": "maneuver_plan", "payload": {"config": gto4a_cfg}})
+    assert plan_res["mission_mode"] == "standard_4burn"
+    assert plan_res["summary"]["apsis_pattern"] == "A,A,A,A"
+    assert len(plan_res["burns"]) == 4
+    q_list = plan_res["summary"]["phase_diagnostics"]["feasible_q_sequences"]
+    assert len(q_list) >= 1
+    assert all(len(entry["q_sequence"]) == 3 for entry in q_list)
+    assert all(len(entry["burns"]) == 4 for entry in q_list)
+
+    q_res = engine_cli.dispatch_request({"command": "maneuver_q_sequences", "payload": {"config": gto4a_cfg}})
+    assert q_res["mission_mode"] == "standard_4burn"
+    assert len(q_res["sequences"]) >= 1
+    assert all(len(entry["q_sequence"]) == 3 for entry in q_res["sequences"])
+
+
+def test_standard_4burn_continuous_global_optimal(tmp_path: Path) -> None:
+    gto4a_cfg = json.loads((PRESETS_F4.parent / "GTO4A" / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+
+    opt_res = engine_cli.dispatch_request(
+        {
+            "command": "maneuver_optimize",
+            "payload": {
+                "config": gto4a_cfg,
+                "output_dir": str(tmp_path / "gto4a_global"),
+                "satellite_name": "GTO4A_Global",
+                "export_xlsx": False,
+            },
+        }
+    )
+    assert opt_res["mission_mode"] == "standard_4burn"
+    assert opt_res["optimization_scope"] == "global_all_q"
+    cont = opt_res["continuous_result"]
+    assert cont["mission_mode"] == "standard_4burn"
+    assert len(cont["parameters"]) == 4
+    assert len(opt_res["selected_q_sequence"]) == 3
+    assert cont["hard_constraint_passed"] is True, cont["failed_constraints"]
+
+    evals = opt_res["q_sequence_evaluations"]
+    selected_rows = [row for row in evals if row["selected"]]
+    assert len(selected_rows) == 1
+    winner = selected_rows[0]
+    for row in evals:
+        if row["hard_constraint_passed"] and not row["selected"]:
+            assert winner["total_propellant_kg"] <= row["total_propellant_kg"] + 1.0e-3
+
+
+def test_standard_4burn_continuous_user_q_sequence(tmp_path: Path) -> None:
+    gto4a_cfg = json.loads((PRESETS_F4.parent / "GTO4A" / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+    target_q = [2, 2, 3]
+
+    opt_res = engine_cli.dispatch_request(
+        {
+            "command": "maneuver_optimize",
+            "payload": {
+                "config": gto4a_cfg,
+                "mission_mode": "standard_4burn",
+                "q_sequence": target_q,
+                "output_dir": str(tmp_path / "gto4a_user"),
+                "satellite_name": "GTO4A_UserQ",
+                "export_xlsx": False,
+            },
+        }
+    )
+    assert opt_res["mission_mode"] == "standard_4burn"
+    assert opt_res["optimization_scope"] == "user_q"
+    assert opt_res["selected_q_sequence"] == target_q
+    cont = opt_res["continuous_result"]
+    assert cont["hard_constraint_passed"] is True, cont["failed_constraints"]
+    assert len(cont["parameters"]) == 4
+
+    mv4 = cont["parameters"][-1]
+    assert abs(float(mv4["post_a_km"]) - 42164.2) <= 1.0
+    assert float(mv4["post_e"]) <= 5.0e-3
+    assert abs(float(mv4["post_i_deg"]) - 6.0) <= 0.01
+    lon_err = ((float(mv4["cutoff_longitude_deg_e"]) - 120.0 + 180.0) % 360.0) - 180.0
+    assert abs(lon_err) <= 0.01

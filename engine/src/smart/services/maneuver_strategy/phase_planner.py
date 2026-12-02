@@ -27,14 +27,18 @@ from .config import (
 )
 from .models import DesignManeuverBurn, DesignManeuverResult
 from .propagator import _alpha_from_local_horizontal_vector, _build_checks, _burn_time_for_delta_v, _find_initial_burn_event, _find_next_burn_event, _in_window, _initial_raan_deg, _initial_state_km, _local_horizontal_direction, _orbit_period_min, _rv_to_coe, _solve_dv_for_target_a, _terminal_inclination_trim_delta_v_mps, _uniform_spread, _window_distance, _wrap180
-from .v51_planner import _plan_v51_hard_constrained
+from .config import MISSION_MODE_STANDARD_4BURN, MISSION_MODE_SUPERSYNC_5BURN, apply_mission_mode_override, resolve_mission_mode
+from .standard_pulse_planner import plan_standard_4burn_pulse
+from .supersync_pulse_planner import plan_supersync_5burn_pulse as _plan_v51_hard_constrained
 
 def plan_design_maneuver_strategy(
     payload: dict[str, Any] | None,
     *,
     feasibility_only: bool = False,
+    mission_mode: str | None = None,
 ) -> DesignManeuverResult:
-    config = normalize_design_maneuver_strategy_payload(payload)
+    config = apply_mission_mode_override(payload, mission_mode)
+    resolved_mode = resolve_mission_mode(config, mission_mode=mission_mode)
     warnings: list[str] = []
 
     initial = config["initial"]
@@ -82,18 +86,33 @@ def plan_design_maneuver_strategy(
     if user_count > 0 and user_count < recommended_count:
         warnings.append("用户指定次数小于自动推荐次数，可能导致点火时长超限。")
 
-    if orbit_type == "supersynchronous_transfer" and bool(config["hard_constraint_planner"]["enabled"]):
-        return _plan_v51_hard_constrained(
-            config,
-            orbit_type=orbit_type,
-            dv_total_est=dv_total_est,
-            design_dv=design_dv,
-            recommended_count=recommended_count,
-            actual_count=actual_count,
-            user_count=user_count,
-            warnings=warnings,
-            feasibility_only=feasibility_only,
-        )
+    if bool(config["hard_constraint_planner"]["enabled"]):
+        if resolved_mode == MISSION_MODE_STANDARD_4BURN:
+            return plan_standard_4burn_pulse(
+                config,
+                orbit_type=orbit_type,
+                dv_total_est=dv_total_est,
+                design_dv=design_dv,
+                recommended_count=4,
+                actual_count=4,
+                user_count=user_count,
+                warnings=warnings,
+                feasibility_only=feasibility_only,
+            )
+        if resolved_mode == MISSION_MODE_SUPERSYNC_5BURN:
+            res = _plan_v51_hard_constrained(
+                config,
+                orbit_type=orbit_type,
+                dv_total_est=dv_total_est,
+                design_dv=design_dv,
+                recommended_count=recommended_count,
+                actual_count=actual_count,
+                user_count=user_count,
+                warnings=warnings,
+                feasibility_only=feasibility_only,
+            )
+            res.summary.setdefault("mission_mode", MISSION_MODE_SUPERSYNC_5BURN)
+            return res
 
     apsis_pattern = _apsis_pattern(config, orbit_type, actual_count)
     delta_vs = _distribute_delta_v(
