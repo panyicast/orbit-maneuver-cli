@@ -6,11 +6,11 @@
 
 - `.venv/`：独立的 Python 3.8.10 虚拟环境（依赖清单见 `requirements.txt`）
 - `engine/engine_cli.py`：无头计算 CLI 入口（UTF-8 NDJSON 输入输出）
-- `engine/src/smart/`：变轨策略、脉冲规划、连续推力优化、发射窗口扫描、SPICE 与 STK `.e` 星历导出核心源码
+- `engine/src/smart/`：变轨策略、脉冲规划、连续推力优化、SPICE 与 STK `.e` 星历导出核心源码
 - `engine/data/kernels/`：SPICE 星历与地球定向内核文件
 - `engine/tests/test_engine_cli.py`：引擎 CLI 与端到端回归测试
 - `engine/smart_stk_engine.spec`：PyInstaller 打包配置
-- `presets/F4/`：F4 预设参数与配置示例
+- `presets/F4/`、`presets/GTO4A/`：超同步 5 次（`4A+1P`）与标准转移 4 次（`4A`）预设配置示例
 - `scripts/build-engine.ps1`：本地独立引擎打包脚本（已指向当前目录 `.venv`）
 - `run_cli.bat`：CLI 便捷启动脚本（自动清空 `PYTHONPATH` / `PYTHONHOME`）
 
@@ -55,10 +55,11 @@
 - `defaults`：获取默认配置与 F4 预设配置
 - `maneuver_q_sequences`：筛选可行的变轨相位序列 `q`
 - `maneuver_plan`：执行 V5.1 脉冲变轨策略规划
-- `maneuver_optimize`：执行 MV1~MV5 连续推力链参数优化与星历/Excel 导出
+- `maneuver_optimize`：执行连续推力链参数优化（支持超同步 5 次与标准转移 4 次）与星历/Excel 导出
 - `maneuver_export_xlsx`：将已有连续推力优化结果导出为 Excel
-- `launch_window`：扫描可行发射窗口并输出 CSV 与甘特图数据
 - `export_ephemeris`：根据轨道历史 CSV 导出指定历元的 STK `.e` 星历文件
+
+> 注：发射窗口扫描功能已拆分至独立项目 `D:\Orbit\2.发射窗口CLI`，通过本 CLI 导出的 `full_orbit_history.csv` 与 `maneuver_strategy.json` 衔接调用。
 
 ## 运行单元测试
 

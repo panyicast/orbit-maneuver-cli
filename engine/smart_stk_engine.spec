@@ -47,7 +47,6 @@ hiddenimports = [
     "scipy.linalg",
     "scipy._lib.messagestream",
     "spiceypy",
-    "smart.services.launch_window",
     "smart.services.stk_ephemeris",
     "smart.services.spice_service",
     "smart.services.thrust_direction",

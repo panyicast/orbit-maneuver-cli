@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import math
@@ -31,6 +32,29 @@ class StkEphemerisMetadata:
     scenario_epoch_utc: str
     sample_count: int
     output_path: Path
+
+
+def load_orbit_history_rows(path: str | Path) -> list[dict[str, float | str]]:
+    file_path = Path(path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"Maneuver orbit history not found: {file_path}")
+
+    rows: list[dict[str, float | str]] = []
+    with file_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.DictReader(handle)
+        for raw in reader:
+            row: dict[str, float | str] = {}
+            for key, value in raw.items():
+                if key == "phase":
+                    row[key] = str(value)
+                elif value in (None, ""):
+                    row[key] = float("nan")
+                else:
+                    row[key] = float(value)
+            rows.append(row)
+    if not rows:
+        raise ValueError(f"Maneuver orbit history is empty: {file_path}")
+    return rows
 
 
 def write_stk_ephemeris(

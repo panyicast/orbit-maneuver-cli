@@ -118,18 +118,9 @@ try {
     if ($ephemHeader -notmatch "stk\.v\.11\.0") { throw "Invalid .e header" }
     Write-Host "[SMOKE PASS] maneuver_optimize (.e=$($opt.artifacts.ephemeris_path))" -ForegroundColor Green
 
-    $lw = Invoke-Frozen "launch_window" @{
-        orbit_history_csv = $opt.artifacts.orbit_history_csv
-        maneuver_strategy = $opt.maneuver_strategy
-        launch_window_config = $defs.f4_preset.launch_window
-        output_dir = $smokeOut
-    }
-    if ($lw.windows.Count -ne 4) { throw "Expected 4 F4 windows, got $($lw.windows.Count)" }
-    Write-Host "[SMOKE PASS] launch_window (windows=$($lw.windows.Count), samples=$($lw.samples_count))" -ForegroundColor Green
-
     $shifted = Invoke-Frozen "export_ephemeris" @{
         orbit_history_csv = $opt.artifacts.orbit_history_csv
-        scenario_epoch_utc = $lw.windows[0].t0_start_utc
+        scenario_epoch_utc = "2026-05-15T07:50:00Z"
         output_path = (Join-Path $smokeOut "win1.e")
     }
     if (-not (Test-Path $shifted.ephemeris_path)) { throw "Missing shifted win1.e" }

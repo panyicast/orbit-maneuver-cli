@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import csv
 import json
 import math
 from pathlib import Path
@@ -48,18 +47,18 @@ def test_health_and_defaults(tmp_path: Path) -> None:
 
     _, defaults = _run_cli_subprocess(tmp_path, "defaults", {})
     assert "design_maneuver_strategy" in defaults
-    assert "launch_window" in defaults
+    assert "launch_window" not in defaults
     assert defaults["f4_preset"] is not None
+    assert "launch_window" not in defaults["f4_preset"]
     assert defaults["f4_preset"]["design_maneuver_strategy"]["target"]["lon_degE"] == 120.0
 
 
-def test_f4_maneuver_plan_optimize_and_launch_window_e2e(tmp_path: Path) -> None:
+def test_f4_maneuver_plan_optimize_and_ephemeris_e2e(tmp_path: Path) -> None:
     f4_cfg = json.loads((PRESETS_F4 / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
     # Pin known optimal F4 phase sequence [3,3,2],0 (matching SMART_WIN7 fast regression test)
     f4_cfg["apsis"]["pattern_mode"] = "user"
     f4_cfg["hard_constraint_planner"]["q_AA_user"] = [3, 3, 2]
     f4_cfg["hard_constraint_planner"]["q_AP_user"] = 0
-    f4_lw = json.loads((PRESETS_F4 / "launch_window.json").read_text(encoding="utf-8"))
 
     # 1. q sequences
     q_res = engine_cli.dispatch_request({"command": "maneuver_q_sequences", "payload": {"config": f4_cfg}})
@@ -143,50 +142,24 @@ def test_f4_maneuver_plan_optimize_and_launch_window_e2e(tmp_path: Path) -> None
         assert abs(norm - 1.0) < 1e-9
         assert burn["main_burn_duration_s"] > 0.0
 
-    # 4. Launch window computation (full F4 span via subprocess to test streaming NDJSON progress)
-    lw_dir = tmp_path / "lw_out"
-    progress, lw_res = _run_cli_subprocess(
-        tmp_path,
-        "launch_window",
-        {
-            "orbit_history_csv": str(orbit_csv),
-            "maneuver_strategy": opt_res["maneuver_strategy"],
-            "launch_window_config": f4_lw,
-            "output_dir": str(lw_dir),
-        },
-    )
-    assert len(progress) >= 2
-    windows = lw_res["windows"]
-    assert len(windows) == 4
-    assert windows[0]["window_start_bj"].startswith("2026-05-15 15:1")
-    assert windows[0]["window_end_bj"].startswith("2026-05-15 17:")
-    assert 100.0 <= windows[0]["duration_min"] <= 125.0
-    assert windows[0]["first_orbit_shadow_min"] > 0.0
+    # 4. Verify launch_window command is decoupled from maneuver CLI
+    with pytest.raises(ValueError, match="Unsupported engine command"):
+        engine_cli.dispatch_request({"command": "launch_window", "payload": {}})
 
-    results_csv = Path(lw_res["results_csv"])
-    assert results_csv.is_file()
-    with results_csv.open("r", encoding="utf-8-sig", newline="") as handle:
-        csv_rows = list(csv.reader(handle))
-    assert csv_rows[0] == engine_cli.LAUNCH_WINDOW_RESULT_HEADERS
-    assert len(csv_rows) == 5
-
-    assert len(lw_res["gantt_rows"]) >= 2
-    assert lw_res["gantt_rows"][0]["label"] == "发射窗口计算结果"
-    assert len(lw_res["gantt_rows"][0]["segments"]) == 4
-
-    # 5. Re-export ephemeris shifted to first feasible launch window T0
+    # 5. Re-export ephemeris shifted to a custom scenario epoch
+    target_epoch = "2026-05-15T07:50:00Z"
     shifted = engine_cli.dispatch_request(
         {
             "command": "export_ephemeris",
             "payload": {
                 "orbit_history_csv": str(orbit_csv),
-                "scenario_epoch_utc": windows[0]["t0_start_utc"],
+                "scenario_epoch_utc": target_epoch,
                 "output_path": str(tmp_path / "window1_preview.e"),
             },
         }
     )
     assert Path(shifted["ephemeris_path"]).is_file()
-    assert engine_cli.parse_utc(shifted["scenario_epoch_utc"]) == engine_cli.parse_utc(windows[0]["t0_start_utc"])
+    assert engine_cli.parse_utc(shifted["scenario_epoch_utc"]) == engine_cli.parse_utc(target_epoch)
 
 
 def test_f4_full_auto_pulse_plan_speed_and_accuracy() -> None:
