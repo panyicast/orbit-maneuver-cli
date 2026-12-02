@@ -51,13 +51,25 @@
 
 ### 3. 支持的 CLI 命令
 
-- `health`：检查 Python 版本、NumPy/SciPy/SPICE 状态与内核路径
-- `defaults`：获取默认配置与 F4 预设配置
+- `health`：检查 Python 版本、NumPy/SciPy/SPICE/HPOP 状态与内核路径
+- `defaults`：获取默认配置与 F4 / GTO4A 预设配置
 - `maneuver_q_sequences`：筛选可行的变轨相位序列 `q`
 - `maneuver_plan`：执行 V5.1 脉冲变轨策略规划
-- `maneuver_optimize`：执行连续推力链参数优化（支持超同步 5 次与标准转移 4 次）与星历/Excel 导出
+- `maneuver_optimize`：执行连续推力链参数优化（支持超同步 5 次与标准转移 4 次）与星历/Excel 导出；支持可选 `hpop_mode`（`"none"` / `"verify"` / `"refine"`）与 `hpop_config`
+- `maneuver_hpop_verify`：在高精度 HPOP 动力学模型下对已有连续推力策略进行复算验算，输出 J2 与 HPOP 终端及逐次点火偏差对比（可选导出 `hpop_` 前缀轨迹与 STK `.e` 星历）
+- `maneuver_hpop_refine`：在高精度 HPOP 动力学模型下对已有连续推力策略执行基准验算与差分修正微调（5 次超同步对齐 MV1~MV3 关机半长轴、MV4 近地点高度与倾角/经度联合微调及 MV5 近地点圆化；4 次标准转移对齐 MV1~MV2、MV3 经度闭合及 MV4 倾角/圆化），并输出微调前后对比及高精度轨迹文件
 - `maneuver_export_xlsx`：将已有连续推力优化结果导出为 Excel
 - `export_ephemeris`：根据轨道历史 CSV 导出指定历元的 STK `.e` 星历文件
+
+### 4. HPOP 高精度动力学模型说明
+
+HPOP 模型（`smart.services.maneuver_strategy.hpop_force_model`）零新增第三方依赖，包含：
+- **地球非球形引力**：内嵌 EGM2008 4π 归一化系数（默认 8×8，最高支持 12×12），采用无奇点 Pines/Helmholtz 笛卡尔递推 + SPICE `J2000 <-> ITRF93` 高精度地球定向转换；
+- **日月三体引力**：基于 SPICE `de440s.bsp` 精确星历（带可配置时间桶缓存）；
+- **太阳光压（SRP）**：球面模型（默认 `srp_area_m2=20.0`、`srp_cr=1.0`），支持地球与月球圆柱地影判断；
+- **大气阻力（可选）**：默认关闭（`drag_enabled=false`），开启后对 2000 km 以下计算共转指数大气阻力。
+
+配置位于 `config["hpop"]`（或请求体 `hpop_config`），常用字段：`gravity_lmax`、`third_body_enabled`、`srp_enabled`、`srp_shadow_enabled`、`srp_area_m2`、`srp_cr`、`drag_enabled`、`drag_area_m2`、`drag_cd`、`body_cache_step_s`、`coast_rtol`、`coast_atol`。
 
 > 注：发射窗口扫描功能已拆分至独立项目 `D:\Orbit\2.发射窗口CLI`，通过本 CLI 导出的 `full_orbit_history.csv` 与 `maneuver_strategy.json` 衔接调用。
 

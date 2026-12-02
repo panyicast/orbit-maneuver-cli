@@ -55,6 +55,16 @@ from smart.services.maneuver_strategy.propagator import (
     initial_design_maneuver_subsatellite_longitude_deg_e,
 )
 from smart.services.maneuver_strategy.q_search import find_feasible_q_sequences
+from smart.services.maneuver_strategy.hpop_force_model import (
+    DEFAULT_HPOP_CONFIG,
+    hpop_accel_km_s2,
+    normalize_hpop_config,
+    verify_hpop_kernels,
+)
+from smart.services.maneuver_strategy.hpop_verifier import (
+    refine_continuous_thrust_in_hpop,
+    verify_continuous_thrust_in_hpop,
+)
 
 
 def optimize_continuous_thrust_model_parameters(
@@ -131,4 +141,10 @@ __all__ = [
     "parse_q_sequence",
     "plan_design_maneuver_strategy",
     "pulse_raan_eligibility_margin_deg",
+    "DEFAULT_HPOP_CONFIG",
+    "hpop_accel_km_s2",
+    "normalize_hpop_config",
+    "verify_hpop_kernels",
+    "verify_continuous_thrust_in_hpop",
+    "refine_continuous_thrust_in_hpop",
 ]

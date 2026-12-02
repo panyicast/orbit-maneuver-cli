@@ -814,3 +814,147 @@ def test_standard_4burn_continuous_user_q_sequence(tmp_path: Path) -> None:
     assert abs(float(mv4["post_i_deg"]) - 6.0) <= 0.01
     lon_err = ((float(mv4["cutoff_longitude_deg_e"]) - 120.0 + 180.0) % 360.0) - 180.0
     assert abs(lon_err) <= 0.01
+
+
+def test_hpop_force_model_gravity_and_perturbations() -> None:
+    import numpy as np
+
+    health = engine_cli.dispatch_request({"command": "health", "payload": {}})
+    assert health["hpop_available"] is True
+
+    from smart.services.maneuver_strategy.hpop_force_model import (
+        MU_EARTH_M3_S2,
+        egm2008_accel_itrf_m_s2,
+        hpop_accel_km_s2,
+        normalize_hpop_config,
+        utc_to_et,
+    )
+
+    # 1. lmax=0 matches exact Keplerian two-body gravity
+    r_geo_m = np.array([42164000.0, 0.0, 0.0], dtype=np.float64)
+    a_two_body = egm2008_accel_itrf_m_s2(r_geo_m, lmax=0)
+    expected_x = -MU_EARTH_M3_S2 / (42164000.0 ** 2)
+    assert abs(float(a_two_body[0]) - expected_x) <= 1.0e-15
+    assert abs(float(a_two_body[1])) <= 1.0e-18
+    assert abs(float(a_two_body[2])) <= 1.0e-18
+
+    # 2. EGM2008 8x8 at GTO perigee includes strong J2 + tesseral perturbation vs two-body
+    r_gto_m = np.array([6600000.0, 1200000.0, 1500000.0], dtype=np.float64)
+    a_0 = egm2008_accel_itrf_m_s2(r_gto_m, lmax=0)
+    a_8 = egm2008_accel_itrf_m_s2(r_gto_m, lmax=8)
+    diff_norm = float(np.linalg.norm(a_8 - a_0))
+    assert 1.0e-3 < diff_norm < 5.0e-2
+
+    # 3. Third-body + SRP toggles produce physical perturbations at GEO
+    et = utc_to_et("2026-04-24T13:54:27Z")
+    r_km = np.array([42164.2, 0.0, 0.0], dtype=np.float64)
+    v_km = np.array([0.0, 3.07466, 0.0], dtype=np.float64)
+    cfg_grav_only = normalize_hpop_config({"third_body_enabled": False, "srp_enabled": False})
+    cfg_tb = normalize_hpop_config({"third_body_enabled": True, "srp_enabled": False})
+    cfg_full = normalize_hpop_config({"third_body_enabled": True, "srp_enabled": True, "srp_area_m2": 20.0, "srp_cr": 1.0})
+
+    acc_g = hpop_accel_km_s2(r_km, v_km, et, mass_kg=4000.0, hpop_cfg=cfg_grav_only)
+    acc_tb = hpop_accel_km_s2(r_km, v_km, et, mass_kg=4000.0, hpop_cfg=cfg_tb)
+    acc_full = hpop_accel_km_s2(r_km, v_km, et, mass_kg=4000.0, hpop_cfg=cfg_full)
+    tb_diff_m_s2 = float(np.linalg.norm(acc_tb - acc_g)) * 1000.0
+    srp_diff_m_s2 = float(np.linalg.norm(acc_full - acc_tb)) * 1000.0
+    assert 1.0e-7 < tb_diff_m_s2 < 5.0e-5
+    assert 1.0e-9 < srp_diff_m_s2 < 1.0e-6
+
+
+def test_f4_5burn_hpop_verify_and_refine(tmp_path: Path) -> None:
+    f4_cfg = json.loads((PRESETS_F4 / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+    opt_res = engine_cli.dispatch_request(
+        {
+            "command": "maneuver_optimize",
+            "payload": {
+                "config": f4_cfg,
+                "mission_mode": "supersync_5burn",
+                "q_sequence": [3, 3, 2, 0],
+                "output_dir": str(tmp_path / "f4_j2"),
+                "satellite_name": "F4_J2",
+                "export_xlsx": False,
+            },
+        }
+    )
+    assert opt_res["continuous_result"]["hard_constraint_passed"] is True
+
+    ver_res = engine_cli.dispatch_request(
+        {
+            "command": "maneuver_hpop_verify",
+            "payload": {
+                "config": f4_cfg,
+                "continuous_result": opt_res["continuous_result"],
+                "mission_mode": "supersync_5burn",
+                "include_orbit_history": False,
+            },
+        }
+    )
+    assert ver_res["mission_mode"] == "supersync_5burn"
+    assert len(ver_res["comparison"]["per_burn_diffs"]) == 5
+    # Under HPOP perturbations, unrefined J2 schedule drifts noticeably in longitude/SMA
+    assert abs(float(ver_res["comparison"]["hpop_terminal"]["a_err_km"])) > 1.0
+
+    ref_res = engine_cli.dispatch_request(
+        {
+            "command": "maneuver_hpop_refine",
+            "payload": {
+                "config": f4_cfg,
+                "continuous_result": opt_res["continuous_result"],
+                "mission_mode": "supersync_5burn",
+                "output_dir": str(tmp_path / "f4_hpop"),
+                "satellite_name": "F4_HPOP",
+                "export_xlsx": False,
+            },
+        }
+    )
+    cont_hp = ref_res["continuous_result"]
+    assert cont_hp["hard_constraint_passed"] is True, cont_hp["failed_constraints"]
+    assert len(cont_hp["parameters"]) == 5
+
+    mv4 = cont_hp["parameters"][3]
+    mv5 = cont_hp["parameters"][4]
+    re_km = float(f4_cfg["earth"]["Re_km"])
+    mv4_hp_err = abs(float(mv4["post_a_km"]) * (1.0 - float(mv4["post_e"])) - re_km - (42164.2 - re_km))
+    assert mv4_hp_err <= 0.05
+    assert abs(float(mv4["post_i_deg"]) - 6.0) <= 0.01
+    assert abs(float(mv5["post_a_km"]) - 42164.2) <= 1.0
+    assert float(mv5["post_e"]) <= 1.0e-3
+    lon_err = ((float(mv5["cutoff_longitude_deg_e"]) - 120.0 + 180.0) % 360.0) - 180.0
+    assert abs(lon_err) <= 0.01
+    assert Path(ref_res["artifacts"]["ephemeris_path"]).is_file()
+    assert Path(ref_res["artifacts"]["orbit_history_csv"]).is_file()
+
+
+def test_gto4a_4burn_hpop_chained_refine(tmp_path: Path) -> None:
+    gto4a_cfg = json.loads((PRESETS_F4.parent / "GTO4A" / "design_maneuver_strategy.json").read_text(encoding="utf-8"))
+    opt_res = engine_cli.dispatch_request(
+        {
+            "command": "maneuver_optimize",
+            "payload": {
+                "config": gto4a_cfg,
+                "mission_mode": "standard_4burn",
+                "q_sequence": [2, 2, 3],
+                "hpop_mode": "refine",
+                "output_dir": str(tmp_path / "gto4a_hpop"),
+                "satellite_name": "GTO4A_HPOP",
+                "export_xlsx": False,
+            },
+        }
+    )
+    assert opt_res["continuous_result"]["hard_constraint_passed"] is True
+    assert "hpop" in opt_res
+    hpop_block = opt_res["hpop"]
+    assert hpop_block["mode"] == "refine"
+    cont_hp = hpop_block["continuous_result"]
+    assert cont_hp["hard_constraint_passed"] is True, cont_hp["failed_constraints"]
+    assert len(cont_hp["parameters"]) == 4
+
+    mv4 = cont_hp["parameters"][-1]
+    assert abs(float(mv4["post_a_km"]) - 42164.2) <= 1.0
+    assert float(mv4["post_e"]) <= 5.0e-3
+    assert abs(float(mv4["post_i_deg"]) - 6.0) <= 0.01
+    lon_err = ((float(mv4["cutoff_longitude_deg_e"]) - 120.0 + 180.0) % 360.0) - 180.0
+    assert abs(lon_err) <= 0.01
+    assert Path(hpop_block["artifacts"]["ephemeris_path"]).is_file()
+    assert Path(hpop_block["artifacts"]["orbit_history_csv"]).is_file()

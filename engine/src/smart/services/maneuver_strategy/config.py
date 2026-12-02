@@ -7,6 +7,7 @@ from typing import Any
 
 from smart.domain.models import OrbitalElements
 from smart.services.earth_orientation import format_utc, utc_now_iso_z
+from .hpop_force_model import DEFAULT_HPOP_CONFIG, normalize_hpop_config
 
 def default_design_maneuver_strategy_payload() -> dict[str, Any]:
     return {
@@ -193,6 +194,7 @@ def default_design_maneuver_strategy_payload() -> dict[str, Any]:
             "max_local_starts_per_sequence": 1,
             "local_maxiter": 45,
         },
+        "hpop": copy.deepcopy(DEFAULT_HPOP_CONFIG),
     }
 
 
@@ -424,6 +426,7 @@ def normalize_design_maneuver_strategy_payload(payload: dict[str, Any] | None) -
     result["distribution"]["first_post_a_control_km"] = _optional_float(
         result["distribution"].get("first_post_a_control_km")
     )
+    result["hpop"] = normalize_hpop_config(result.get("hpop"))
     return result
 
 

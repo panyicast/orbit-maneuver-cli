@@ -54,6 +54,9 @@ from smart.services.design_maneuver_strategy import (  # noqa: E402
     optimize_continuous_thrust_model_parameters,
     optimize_continuous_thrust_strategy,
     plan_design_maneuver_strategy,
+    refine_continuous_thrust_in_hpop,
+    verify_continuous_thrust_in_hpop,
+    verify_hpop_kernels,
 )
 from smart.services.earth_orientation import format_utc, greenwich_angle_at_utc, parse_utc  # noqa: E402
 
@@ -127,12 +130,19 @@ def _handle_health(_payload: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         spice_pkg = False
 
+    try:
+        verify_hpop_kernels()
+        hpop_ready = spice_pkg
+    except Exception:
+        hpop_ready = False
+
     preset_dir = _preset_dir()
     return {
         "python_version": sys.version.split()[0],
         "numpy_version": getattr(np, "__version__", "unknown"),
         "scipy_version": getattr(scipy, "__version__", "unknown"),
         "spice_available": spice_pkg,
+        "hpop_available": hpop_ready,
         "spice_kernels_found": kernels,
         "spice_kernel_dir": kernel_root,
         "frozen": is_frozen(),
@@ -315,9 +325,68 @@ def _build_astrogator_burn_descriptors(
     return descriptors
 
 
-def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
+def _export_continuous_artifacts(
+    opt_result: ContinuousThrustOptimizationResult,
+    config: dict[str, Any],
+    *,
+    out_dir: Path,
+    sat_name: str,
+    export_xlsx: bool = False,
+    file_prefix: str = "",
+) -> tuple[dict[str, Any], list[dict[str, Any]], float, dict[str, Any]]:
     from smart.services.stk_ephemeris import derive_stk_time_bounds, write_stk_ephemeris
 
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_name = f"{file_prefix}full_orbit_history.csv"
+    json_name = f"{file_prefix}maneuver_strategy.json"
+    ephem_name = f"{sat_name}_{file_prefix}orbit.e" if file_prefix else f"{sat_name}_orbit.e"
+    xlsx_name = f"{sat_name}_{file_prefix}maneuver_strategy.xlsx" if file_prefix else f"{sat_name}_maneuver_strategy.xlsx"
+
+    orbit_csv_path = export_continuous_thrust_orbit_history_csv(opt_result, out_dir / csv_name)
+    strategy_payload = continuous_thrust_result_to_maneuver_strategy_payload(opt_result, config)
+    strategy_json_path = out_dir / json_name
+    strategy_json_path.write_text(json.dumps(strategy_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    scenario_epoch_utc = format_utc(config["initial"]["t0_epoch"])
+    ephemeris_meta = write_stk_ephemeris(
+        opt_result.orbit_history_rows,
+        out_dir / ephem_name,
+        scenario_epoch_utc=scenario_epoch_utc,
+    )
+    stk_start, stk_stop = derive_stk_time_bounds(
+        opt_result.orbit_history_rows,
+        scenario_epoch_utc=ephemeris_meta.scenario_epoch_utc,
+    )
+
+    xlsx_path_str = ""
+    if export_xlsx:
+        xlsx_path = export_continuous_thrust_maneuver_strategy_xlsx(
+            opt_result,
+            config,
+            out_dir / xlsx_name,
+        )
+        xlsx_path_str = str(xlsx_path)
+
+    astrogator_burns = _build_astrogator_burn_descriptors(opt_result, config, strategy_payload)
+    gmst_deg = math.degrees(greenwich_angle_at_utc(scenario_epoch_utc))
+    initial = config["initial"]
+    initial_raan_deg = (float(initial["lon_node_deg"]) + gmst_deg) % 360.0
+
+    artifacts = {
+        "output_dir": str(out_dir),
+        "orbit_history_csv": str(orbit_csv_path),
+        "maneuver_strategy_json": str(strategy_json_path),
+        "ephemeris_path": str(ephemeris_meta.output_path),
+        "xlsx_path": xlsx_path_str,
+        "scenario_epoch_utc": ephemeris_meta.scenario_epoch_utc,
+        "stk_start_time": stk_start,
+        "stk_stop_time": stk_stop,
+        "sample_count": ephemeris_meta.sample_count,
+    }
+    return strategy_payload, astrogator_burns, initial_raan_deg, artifacts
+
+
+def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
     out_dir = Path(payload.get("output_dir") or tempfile.mkdtemp(prefix="smart_stk_")).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     sat_name = str(payload.get("satellite_name") or "SMART_Sat").strip() or "SMART_Sat"
@@ -327,6 +396,10 @@ def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
     optimize_mode = str(payload.get("optimize_mode") or "auto")
     max_candidates = payload.get("max_candidates")
     mission_mode = payload.get("mission_mode")
+    hpop_mode = str(payload.get("hpop_mode") or "none").strip().lower()
+    if hpop_mode not in ("none", "", "verify", "refine"):
+        raise ValueError(f"Unsupported hpop_mode: {hpop_mode!r} (expected 'none', 'verify', or 'refine').")
+    hpop_config = payload.get("hpop_config")
 
     base_plan = None
     if payload.get("plan_result"):
@@ -355,38 +428,16 @@ def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
     config = normalize_design_maneuver_strategy_payload(plan_result.config)
 
     _emit_progress(4, 5, "正在导出轨迹历史、策略配置与 STK .e 星历...")
-    orbit_csv_path = export_continuous_thrust_orbit_history_csv(opt_result, out_dir / "full_orbit_history.csv")
-    strategy_payload = continuous_thrust_result_to_maneuver_strategy_payload(opt_result, config)
-    strategy_json_path = out_dir / "maneuver_strategy.json"
-    strategy_json_path.write_text(json.dumps(strategy_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    scenario_epoch_utc = format_utc(config["initial"]["t0_epoch"])
-    ephemeris_meta = write_stk_ephemeris(
-        opt_result.orbit_history_rows,
-        out_dir / f"{sat_name}_orbit.e",
-        scenario_epoch_utc=scenario_epoch_utc,
-    )
-    stk_start, stk_stop = derive_stk_time_bounds(
-        opt_result.orbit_history_rows,
-        scenario_epoch_utc=ephemeris_meta.scenario_epoch_utc,
+    strategy_payload, astrogator_burns, initial_raan_deg, artifacts = _export_continuous_artifacts(
+        opt_result,
+        config,
+        out_dir=out_dir,
+        sat_name=sat_name,
+        export_xlsx=export_xlsx,
+        file_prefix="",
     )
 
-    xlsx_path_str = ""
-    if export_xlsx:
-        xlsx_path = export_continuous_thrust_maneuver_strategy_xlsx(
-            opt_result,
-            config,
-            out_dir / f"{sat_name}_maneuver_strategy.xlsx",
-        )
-        xlsx_path_str = str(xlsx_path)
-
-    astrogator_burns = _build_astrogator_burn_descriptors(opt_result, config, strategy_payload)
-    gmst_deg = math.degrees(greenwich_angle_at_utc(scenario_epoch_utc))
-    initial = config["initial"]
-    initial_raan_deg = (float(initial["lon_node_deg"]) + gmst_deg) % 360.0
-
-    _emit_progress(5, 5, "连续推力优化与文件导出完成")
-    return {
+    response: dict[str, Any] = {
         "plan_result": design_maneuver_result_to_payload(plan_result),
         "continuous_result": continuous_thrust_result_to_payload(opt_result),
         "selected_q_sequence": [int(v) for v in opt_result.selected_q_sequence],
@@ -396,17 +447,171 @@ def _handle_maneuver_optimize(payload: dict[str, Any]) -> dict[str, Any]:
         "maneuver_strategy": strategy_payload,
         "initial_raan_deg": initial_raan_deg,
         "astrogator_burns": astrogator_burns,
-        "artifacts": {
-            "output_dir": str(out_dir),
-            "orbit_history_csv": str(orbit_csv_path),
-            "maneuver_strategy_json": str(strategy_json_path),
-            "ephemeris_path": str(ephemeris_meta.output_path),
-            "xlsx_path": xlsx_path_str,
-            "scenario_epoch_utc": ephemeris_meta.scenario_epoch_utc,
-            "stk_start_time": stk_start,
-            "stk_stop_time": stk_stop,
-            "sample_count": ephemeris_meta.sample_count,
-        },
+        "artifacts": artifacts,
+    }
+
+    if hpop_mode == "verify":
+        ver = verify_continuous_thrust_in_hpop(
+            config,
+            opt_result,
+            hpop_config=hpop_config,
+            include_orbit_history=True,
+            mission_mode=str(opt_result.mission_mode or resolved_mode),
+            progress_callback=_emit_progress,
+        )
+        hpop_res = ver["hpop_result"]
+        hpop_strat, hpop_astro, _, hpop_artifacts = _export_continuous_artifacts(
+            hpop_res,
+            config,
+            out_dir=out_dir,
+            sat_name=sat_name,
+            export_xlsx=export_xlsx,
+            file_prefix="hpop_",
+        )
+        response["hpop"] = {
+            "mode": "verify",
+            "hpop_config": ver["hpop_config"],
+            "continuous_result": continuous_thrust_result_to_payload(hpop_res),
+            "comparison": ver["comparison"],
+            "maneuver_strategy": hpop_strat,
+            "astrogator_burns": hpop_astro,
+            "artifacts": hpop_artifacts,
+        }
+    elif hpop_mode == "refine":
+        ref = refine_continuous_thrust_in_hpop(
+            config,
+            opt_result,
+            hpop_config=hpop_config,
+            include_orbit_history=True,
+            mission_mode=str(opt_result.mission_mode or resolved_mode),
+            progress_callback=_emit_progress,
+        )
+        hpop_res = ref["hpop_result"]
+        hpop_strat, hpop_astro, _, hpop_artifacts = _export_continuous_artifacts(
+            hpop_res,
+            config,
+            out_dir=out_dir,
+            sat_name=sat_name,
+            export_xlsx=export_xlsx,
+            file_prefix="hpop_",
+        )
+        response["hpop"] = {
+            "mode": "refine",
+            "hpop_config": ref["hpop_config"],
+            "continuous_result": continuous_thrust_result_to_payload(hpop_res),
+            "before_continuous_result": continuous_thrust_result_to_payload(ref["before_hpop_result"]),
+            "before_comparison": ref["before_comparison"],
+            "after_comparison": ref["after_comparison"],
+            "maneuver_strategy": hpop_strat,
+            "astrogator_burns": hpop_astro,
+            "artifacts": hpop_artifacts,
+        }
+
+    _emit_progress(5, 5, "连续推力优化与文件导出完成")
+    return response
+
+
+def _handle_maneuver_hpop_verify(payload: dict[str, Any]) -> dict[str, Any]:
+    config = normalize_design_maneuver_strategy_payload(payload.get("config"))
+    mission_mode = payload.get("mission_mode")
+    if mission_mode not in (None, ""):
+        config = apply_mission_mode_override(config, mission_mode)
+    opt_result = continuous_thrust_result_from_payload(payload.get("continuous_result"))
+    resolved_mode = (
+        resolve_mission_mode(config, mission_mode=mission_mode)
+        if mission_mode not in (None, "")
+        else (opt_result.mission_mode or resolve_mission_mode(config))
+    )
+    export_artifacts = bool(payload.get("export_artifacts", payload.get("output_dir") is not None))
+    include_orbit_history = bool(payload.get("include_orbit_history", True if export_artifacts else True))
+    hpop_config = payload.get("hpop_config")
+
+    ver = verify_continuous_thrust_in_hpop(
+        config,
+        opt_result,
+        hpop_config=hpop_config,
+        include_orbit_history=include_orbit_history,
+        mission_mode=resolved_mode,
+        progress_callback=_emit_progress,
+    )
+    hpop_res = ver["hpop_result"]
+    strategy_payload = continuous_thrust_result_to_maneuver_strategy_payload(hpop_res, config)
+    astrogator_burns = _build_astrogator_burn_descriptors(hpop_res, config, strategy_payload)
+    artifacts: dict[str, Any] = {}
+    if export_artifacts:
+        out_dir = Path(payload.get("output_dir") or tempfile.mkdtemp(prefix="smart_hpop_")).expanduser().resolve()
+        sat_name = str(payload.get("satellite_name") or "SMART_Sat").strip() or "SMART_Sat"
+        export_xlsx = bool(payload.get("export_xlsx", False))
+        strategy_payload, astrogator_burns, _, artifacts = _export_continuous_artifacts(
+            hpop_res,
+            config,
+            out_dir=out_dir,
+            sat_name=sat_name,
+            export_xlsx=export_xlsx,
+            file_prefix="hpop_",
+        )
+
+    return {
+        "continuous_result": continuous_thrust_result_to_payload(hpop_res),
+        "comparison": ver["comparison"],
+        "hpop_config": ver["hpop_config"],
+        "mission_mode": ver["mission_mode"],
+        "maneuver_strategy": strategy_payload,
+        "astrogator_burns": astrogator_burns,
+        "artifacts": artifacts,
+    }
+
+
+def _handle_maneuver_hpop_refine(payload: dict[str, Any]) -> dict[str, Any]:
+    config = normalize_design_maneuver_strategy_payload(payload.get("config"))
+    mission_mode = payload.get("mission_mode")
+    if mission_mode not in (None, ""):
+        config = apply_mission_mode_override(config, mission_mode)
+    opt_result = continuous_thrust_result_from_payload(payload.get("continuous_result"))
+    resolved_mode = (
+        resolve_mission_mode(config, mission_mode=mission_mode)
+        if mission_mode not in (None, "")
+        else (opt_result.mission_mode or resolve_mission_mode(config))
+    )
+    export_artifacts = bool(payload.get("export_artifacts", payload.get("output_dir") is not None))
+    include_orbit_history = bool(payload.get("include_orbit_history", True))
+    hpop_config = payload.get("hpop_config")
+
+    ref = refine_continuous_thrust_in_hpop(
+        config,
+        opt_result,
+        hpop_config=hpop_config,
+        include_orbit_history=include_orbit_history,
+        mission_mode=resolved_mode,
+        progress_callback=_emit_progress,
+    )
+    hpop_res = ref["hpop_result"]
+    strategy_payload = continuous_thrust_result_to_maneuver_strategy_payload(hpop_res, config)
+    astrogator_burns = _build_astrogator_burn_descriptors(hpop_res, config, strategy_payload)
+    artifacts: dict[str, Any] = {}
+    if export_artifacts:
+        out_dir = Path(payload.get("output_dir") or tempfile.mkdtemp(prefix="smart_hpop_")).expanduser().resolve()
+        sat_name = str(payload.get("satellite_name") or "SMART_Sat").strip() or "SMART_Sat"
+        export_xlsx = bool(payload.get("export_xlsx", False))
+        strategy_payload, astrogator_burns, _, artifacts = _export_continuous_artifacts(
+            hpop_res,
+            config,
+            out_dir=out_dir,
+            sat_name=sat_name,
+            export_xlsx=export_xlsx,
+            file_prefix="hpop_",
+        )
+
+    return {
+        "continuous_result": continuous_thrust_result_to_payload(hpop_res),
+        "before_continuous_result": continuous_thrust_result_to_payload(ref["before_hpop_result"]),
+        "before_comparison": ref["before_comparison"],
+        "after_comparison": ref["after_comparison"],
+        "hpop_config": ref["hpop_config"],
+        "mission_mode": ref["mission_mode"],
+        "maneuver_strategy": strategy_payload,
+        "astrogator_burns": astrogator_burns,
+        "artifacts": artifacts,
     }
 
 
@@ -473,6 +678,8 @@ _HANDLERS = {
     "maneuver_q_sequences": _handle_q_sequences,
     "maneuver_plan": _handle_maneuver_plan,
     "maneuver_optimize": _handle_maneuver_optimize,
+    "maneuver_hpop_verify": _handle_maneuver_hpop_verify,
+    "maneuver_hpop_refine": _handle_maneuver_hpop_refine,
     "maneuver_export_xlsx": _handle_maneuver_export_xlsx,
     "export_ephemeris": _handle_export_ephemeris,
 }

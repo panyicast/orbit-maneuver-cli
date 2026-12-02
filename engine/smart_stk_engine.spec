@@ -68,6 +68,9 @@ hiddenimports = [
     "smart.services.maneuver_strategy.q_search",
     "smart.services.maneuver_strategy.low_thrust",
     "smart.services.maneuver_strategy.exporters",
+    "smart.services.maneuver_strategy.egm2008_coeffs",
+    "smart.services.maneuver_strategy.hpop_force_model",
+    "smart.services.maneuver_strategy.hpop_verifier",
 ]
 
 a = Analysis(
