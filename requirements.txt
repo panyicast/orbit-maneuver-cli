@@ -1,0 +1,5 @@
+numpy==1.24.4
+scipy==1.10.1
+spiceypy==6.0.0
+pytest==7.4.4
+pyinstaller==5.13.2
