@@ -95,6 +95,8 @@ def _prepare_replan_config(
     t_current_utc: str | None = None,
     remaining_mass_kg: float | None = None,
     thrust_scale_override: float | None = None,
+    replan_planning_window_degE: list[float] | tuple[float, float] | None = None,
+    remaining_per_burn_windows_degE: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     cfg = copy.deepcopy(normalize_design_maneuver_strategy_payload(base_config))
     init_in = copy.deepcopy(current_state) if isinstance(current_state, dict) else {}
@@ -121,6 +123,15 @@ def _prepare_replan_config(
     cfg["distribution"]["first_post_a_control_km"] = None
     cfg["longitude"]["per_burn_windows_degE"] = {}
     cfg["engine"]["per_burn_attitude_modes"] = {}
+    if isinstance(replan_planning_window_degE, (list, tuple)) and len(replan_planning_window_degE) >= 2:
+        lo_p = float(replan_planning_window_degE[0])
+        hi_p = float(replan_planning_window_degE[1])
+        cfg["longitude"]["planning_window_degE"] = [lo_p, hi_p]
+        raw_w = cfg["longitude"].get("raw_window_degE", [lo_p, hi_p])
+        if isinstance(raw_w, (list, tuple)) and len(raw_w) >= 2 and lo_p <= hi_p and float(raw_w[0]) <= float(raw_w[1]):
+            cfg["longitude"]["raw_window_degE"] = [min(float(raw_w[0]), lo_p), max(float(raw_w[1]), hi_p)]
+    if isinstance(remaining_per_burn_windows_degE, dict) and remaining_per_burn_windows_degE:
+        cfg["longitude"]["per_burn_windows_degE"] = copy.deepcopy(remaining_per_burn_windows_degE)
     if thrust_scale_override is not None:
         scale = max(0.1, float(thrust_scale_override))
         cfg["engine"]["F_main_N"] = float(cfg["engine"]["F_main_N"]) * scale
@@ -141,6 +152,8 @@ def replan_from_mid_mission_state(
     hpop_config: dict[str, Any] | None = None,
     max_candidates: int = 6,
     thrust_scale_override: float | None = None,
+    replan_planning_window_degE: list[float] | tuple[float, float] | None = None,
+    remaining_per_burn_windows_degE: dict[str, Any] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Replan remaining maneuvers from an arbitrary measured mid-mission state (all 4 input formats)."""
@@ -155,6 +168,8 @@ def replan_from_mid_mission_state(
         t_current_utc=t_current_utc,
         remaining_mass_kg=remaining_mass_kg,
         thrust_scale_override=thrust_scale_override,
+        replan_planning_window_degE=replan_planning_window_degE,
+        remaining_per_burn_windows_degE=remaining_per_burn_windows_degE,
     )
     r_now, v_now, kep_now, state_meta = resolve_initial_state(cfg)
     m_now = float(cfg["initial"]["m0_kg"])
@@ -484,6 +499,8 @@ def replan_after_burn_fault(
     remaining_burn_count: int | str = "auto",
     mission_mode: str | None = None,
     max_candidates: int = 6,
+    replan_planning_window_degE: list[float] | tuple[float, float] | None = None,
+    remaining_per_burn_windows_degE: dict[str, Any] | None = None,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     """Simulate a burn fault on a baseline strategy and generate a full recovery replan."""
@@ -515,6 +532,8 @@ def replan_after_burn_fault(
         hpop_config=hpop_config,
         max_candidates=max_candidates,
         thrust_scale_override=sim["persist_thrust_scale"],
+        replan_planning_window_degE=replan_planning_window_degE,
+        remaining_per_burn_windows_degE=remaining_per_burn_windows_degE,
         progress_callback=progress_callback,
     )
 

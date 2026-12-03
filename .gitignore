@@ -22,3 +22,7 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# WebUI runtime outputs & design scratch
+webui/runs/
+.stitch/

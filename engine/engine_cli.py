@@ -734,6 +734,8 @@ def _handle_maneuver_replan(payload: dict[str, Any]) -> dict[str, Any]:
     mission_mode = payload.get("mission_mode")
     max_candidates = int(payload.get("max_candidates", 6))
     coordinate_system = str(payload.get("coordinate_system") or "Fixed")
+    replan_planning_window = payload.get("replan_planning_window_degE")
+    remaining_per_burn_windows = payload.get("remaining_per_burn_windows_degE")
 
     if isinstance(payload.get("fault"), dict) and payload.get("continuous_result") is not None:
         baseline_res = continuous_thrust_result_from_payload(payload.get("continuous_result"))
@@ -748,6 +750,8 @@ def _handle_maneuver_replan(payload: dict[str, Any]) -> dict[str, Any]:
             remaining_burn_count=remaining_burn_count,
             mission_mode=mission_mode,
             max_candidates=max_candidates,
+            replan_planning_window_degE=replan_planning_window,
+            remaining_per_burn_windows_degE=remaining_per_burn_windows,
             progress_callback=_emit_progress,
         )
     elif isinstance(payload.get("current_state"), dict):
@@ -763,6 +767,8 @@ def _handle_maneuver_replan(payload: dict[str, Any]) -> dict[str, Any]:
             hpop_mode=hpop_mode,
             hpop_config=hpop_config,
             max_candidates=max_candidates,
+            replan_planning_window_degE=replan_planning_window,
+            remaining_per_burn_windows_degE=remaining_per_burn_windows,
             progress_callback=_emit_progress,
         )
     else:
