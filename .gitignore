@@ -26,3 +26,8 @@ Thumbs.db
 # WebUI runtime outputs & design scratch
 webui/runs/
 .stitch/
+
+# Large binary SPICE kernels (download on demand via scripts/download_kernels.py)
+engine/data/kernels/*.bsp
+engine/data/kernels/*.bpc
+engine/data/kernels/*.bc

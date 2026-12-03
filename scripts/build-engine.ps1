@@ -52,6 +52,15 @@ Copy-Item (Join-Path $builtFolder "*") $EngineDist -Recurse -Force
 
 if (-not $SkipSpiceKernels) {
     $kernelSrc = Join-Path $EngineDir "data\kernels"
+    $missingBinary = @(
+        (Join-Path $kernelSrc "de440s.bsp"),
+        (Join-Path $kernelSrc "earth_latest_high_prec.bpc")
+    ) | Where-Object { -not (Test-Path $_) }
+    if ($missingBinary.Count -gt 0) {
+        Write-Host "=== Downloading missing binary SPICE kernels ===" -ForegroundColor Cyan
+        & $VenvPython (Join-Path $ScriptsDir "download_kernels.py")
+        if ($LASTEXITCODE -ne 0) { throw "download_kernels.py failed with exit code $LASTEXITCODE" }
+    }
     $kernelDst = Join-Path $EngineDist "data\kernels"
     New-Item -ItemType Directory -Force -Path $kernelDst | Out-Null
     Copy-Item (Join-Path $kernelSrc "*") $kernelDst -Force
