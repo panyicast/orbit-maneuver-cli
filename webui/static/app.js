@@ -10,7 +10,7 @@ import {
   renderOrbitEvolutionChart,
   renderReplanCompareChart,
 } from "/charts.js";
-import { renderConfigPage } from "/config_editor.js";
+import { escHtml, renderConfigPage } from "/config_editor.js";
 
 const VALID_MODULES = new Set(["config", "strategy", "hpop", "replan", "montecarlo", "exports"]);
 
@@ -151,11 +151,16 @@ function downloadUrl(filePath) {
 
 function showToast(msg, type = "info") {
   const stack = document.getElementById("toast-stack");
+  const safeType = ["info", "ok", "warn", "err"].includes(type) ? type : "info";
   const el = document.createElement("div");
-  el.className = `toast ${type}`;
-  el.innerHTML = `<span style="flex:1; word-break:break-word;">${msg}</span>`;
+  el.className = `toast ${safeType}`;
+  const span = document.createElement("span");
+  span.style.flex = "1";
+  span.style.wordBreak = "break-word";
+  span.textContent = String(msg ?? "");
+  el.appendChild(span);
   stack.appendChild(el);
-  setTimeout(() => el.remove(), type === "err" ? 7000 : 4000);
+  setTimeout(() => el.remove(), safeType === "err" ? 7000 : 4000);
 }
 
 function setProgress(active, pct = 0, text = "") {
@@ -182,14 +187,6 @@ async function apiGet(url) {
   const json = await res.json();
   if (!json.ok) throw new Error(json.error || "API 请求失败");
   return json.data;
-}
-
-function escHtml(v) {
-  return String(v ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
 }
 
 function nowBeijingText() {
@@ -2723,7 +2720,7 @@ function renderExportsModule(stage) {
           <div class="param-card-head"><span class="param-card-title">CSV 转换 STK .e 星历</span></div>
           <div class="field">
             <label class="field-label"><span>轨道历史 CSV 路径</span></label>
-            <input type="text" data-ef="orbit_history_csv" value="${ef.orbit_history_csv}" placeholder="自动填入最近优化生成的 CSV 路径" />
+            <input type="text" data-ef="orbit_history_csv" value="${escHtml(ef.orbit_history_csv)}" placeholder="自动填入最近优化生成的 CSV 路径" />
           </div>
           <div class="grid-2">
             <div class="field">
@@ -2734,8 +2731,8 @@ function renderExportsModule(stage) {
               </select>
             </div>
             <div class="field">
-              <label class="field-label"><span>覆盖历元 (可选)</span><span class="field-unit" title="${ef.scenario_epoch_utc ? `对应 UTC: ${ef.scenario_epoch_utc}` : "默认按北京时间 (UTC+8) 解析"}">北京时间 UTC+8</span></label>
-              <input type="text" data-ef-bj="scenario_epoch_utc" value="${ef.scenario_epoch_utc ? utcIsoToBeijingText(ef.scenario_epoch_utc) : ""}" placeholder="留空自动推断，如 2026-05-14 21:09:19" title="${ef.scenario_epoch_utc ? `对应 UTC: ${ef.scenario_epoch_utc}` : "默认按北京时间 (UTC+8) 解析"}" />
+              <label class="field-label"><span>覆盖历元 (可选)</span><span class="field-unit" title="${escHtml(ef.scenario_epoch_utc ? `对应 UTC: ${ef.scenario_epoch_utc}` : "默认按北京时间 (UTC+8) 解析")}">北京时间 UTC+8</span></label>
+              <input type="text" data-ef-bj="scenario_epoch_utc" value="${escHtml(ef.scenario_epoch_utc ? utcIsoToBeijingText(ef.scenario_epoch_utc) : "")}" placeholder="留空自动推断，如 2026-05-14 21:09:19" title="${escHtml(ef.scenario_epoch_utc ? `对应 UTC: ${ef.scenario_epoch_utc}` : "默认按北京时间 (UTC+8) 解析")}" />
             </div>
           </div>
           <button class="btn btn-cyan" id="btn-export-ephem" style="width:100%;">生成并下载 STK .e 星历</button>

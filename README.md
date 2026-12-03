@@ -1,25 +1,50 @@
-# 变轨策略 CLI（独立运行版）
+# 变轨策略 CLI & 本地 WebUI（独立运行版）
 
-本目录为从 `stk11-plugin` 提取的**纯变轨策略与轨道计算 CLI 引擎**，不包含任何 STK 11 Plugin C# UI 文件、DLL 或构建缓存，并自带独立的 Python 3.8.10 运行环境（`.venv`）。
+本目录为从 `stk11-plugin` 提取并持续升级的**变轨策略与轨道计算 CLI 引擎及本地 WebUI 工作台**，不包含任何 STK 11 Plugin C# UI 文件、DLL 或构建缓存，并自带独立的 Python 3.8.10 运行环境（`.venv`）。
 
 ## 目录结构
 
 - `.venv/`：独立的 Python 3.8.10 虚拟环境（依赖清单见 `requirements.txt`）
 - `engine/engine_cli.py`：无头计算 CLI 入口（UTF-8 NDJSON 输入输出）
 - `engine/src/smart/`：变轨策略、多格式初始状态、三类推力姿态控制律、通用 N 次点火、HPOP 高精度动力学与全约束闭合、在轨应急重规划、并行蒙特卡洛打靶、SPICE 与 STK `.e` 星历导出核心源码
-- `engine/data/kernels/`：SPICE 星历与地球定向内核文件
+- `engine/data/kernels/`：SPICE 星历与地球定向内核文件（大体积二进制内核按需下载）
 - `engine/tests/test_engine_cli.py`：原始引擎 CLI 回归测试（18 项）
 - `engine/tests/test_upgrade_features.py`：六大升级能力全链路测试
+- `engine/tests/test_high_severity_fixes.py`：Fixed 星历精度、BOM 与 WebUI 路径/命令安全测试
+- `engine/tests/test_medium_severity_fixes.py`：物理常数统一、HPOP 缓存上限、WebUI HTTP/SSE 限流、蒙特卡洛异常与前端 XSS 防护测试
 - `engine/smart_stk_engine.spec`：PyInstaller 打包配置
+- `webui/`：零第三方依赖本地 WebUI 服务（`webui/server.py`）与前端交互界面（`webui/static/`，支持参数配置、3D/2D 轨道可视化、SSE 实时进度、HPOP、在轨重规划、蒙特卡洛打靶与星历/Excel 导出）
 - `presets/F4/`、`presets/GTO4A/`：超同步 5 次（`4A+1P`）与标准转移 4 次（`4A`）预设配置示例
+- `scripts/download_kernels.py`：SPICE 二进制星历/地球定向内核按需下载与完整性校验脚本
 - `scripts/build-engine.ps1`：本地独立引擎打包脚本（已指向当前目录 `.venv`）
 - `run_cli.bat`：CLI 便捷启动脚本（自动清空 `PYTHONPATH` / `PYTHONHOME`）
+- `run_webui.bat`：本地 WebUI 一键启动脚本（默认监听 `http://127.0.0.1:8765/`）
 
-## 环境依赖
+## 环境依赖与 SPICE 内核准备
 
 ```powershell
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
+
+小体积文本内核（`naif0012.tls`、`pck00011.tpc`、`earth_assoc_itrf93.tf`）已随仓库提供；大体积二进制内核（`de440s.bsp`、`earth_latest_high_prec.bpc`）默认不纳入 Git 追踪，可通过脚本按需下载并校验：
+
+```powershell
+.venv\Scripts\python.exe scripts\download_kernels.py               # 下载缺失的二进制内核
+.venv\Scripts\python.exe scripts\download_kernels.py --verify-only # 仅校验本地内核完整性
+.venv\Scripts\python.exe scripts\download_kernels.py --force       # 强制刷新最新滚动 EOP 内核
+```
+
+## 本地 WebUI 启动方式
+
+直接双击或命令行运行 `run_webui.bat`（支持传入 `--host`、`--port` 覆盖默认绑定地址）：
+
+```powershell
+.\run_webui.bat
+# 或自定义端口：
+.\run_webui.bat --port 8899
+```
+
+启动后在浏览器访问 `http://127.0.0.1:8765/`。WebUI 后端内置常驻 `engine_cli.py --serve` 桥接与 SSE 实时进度流，并限定文件读写与下载沙箱在 `webui/runs/`（以及只读 `presets/`）范围内。
 
 主要依赖（`requirements.txt`，零新增第三方包）：
 - `numpy==1.24.4`

@@ -19,16 +19,19 @@ Supports:
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 import copy
 import csv
 from dataclasses import asdict
 import math
 import os
 from pathlib import Path
+import pickle
 from typing import Any, Callable
 
 import numpy as np
 
+from smart.logging import get_logger
 from smart.runtime_paths import is_frozen
 from smart.services.earth_orientation import format_utc, greenwich_angle_at_utc
 from smart.services.thrust_direction import (
@@ -665,6 +668,7 @@ def run_maneuver_monte_carlo(
             f"启动蒙特卡洛打靶：{n_samples} 靶（{dyn_norm.upper()} / {guid_norm} / workers={effective_workers}）...",
         )
 
+    _log = get_logger(__name__)
     samples: list[dict[str, Any]] = []
     if effective_workers > 1:
         # Ensure engine/src is on PYTHONPATH so spawned Windows workers import smart cleanly
@@ -678,10 +682,28 @@ def run_maneuver_monte_carlo(
                     samples.append(res)
                     if progress_callback is not None and (done_i == n_samples or done_i % max(1, n_samples // 10) == 0):
                         progress_callback(done_i, n_samples, f"蒙特卡洛进度：{done_i}/{n_samples}")
-        except Exception:
-            # Safe serial fallback if process spawning is restricted
+        except (BrokenProcessPool, OSError, pickle.PicklingError) as exc:
+            # Safe serial fallback only for process-spawning/serialization failures
+            _log.warning(
+                "Monte Carlo ProcessPoolExecutor failed (%s: %s); falling back to serial execution.",
+                type(exc).__name__,
+                exc,
+            )
             effective_workers = 1
             samples = []
+        except RuntimeError as exc:
+            # Only fall back for multiprocessing bootstrap errors before any sample completes;
+            # propagate numerical/solver RuntimeErrors immediately instead of discarding work.
+            err_lower = str(exc).lower()
+            if not samples and ("bootstrap" in err_lower or "multiprocessing" in err_lower or "process" in err_lower):
+                _log.warning(
+                    "Monte Carlo worker startup error (%s); falling back to serial execution.",
+                    exc,
+                )
+                effective_workers = 1
+                samples = []
+            else:
+                raise
 
     if not samples:
         for done_i, task in enumerate(tasks, start=1):

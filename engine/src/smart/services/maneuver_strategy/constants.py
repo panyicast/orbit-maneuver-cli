@@ -2,12 +2,18 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from smart.constants import (
+    EARTH_FLATTENING,
+    G0_M_S2,
+    J2_EARTH,
+    MU_EARTH_KM3_S2,
+    MU_EARTH_M3_S2,
+    OMEGA_EARTH_RAD_S,
+    R_EARTH_KM,
+    R_EARTH_M,
+)
+
 BEIJING_OFFSET = timedelta(hours=8)
-G0_M_S2 = 9.80665
-MU_EARTH_KM3_S2 = 398600.4418
-R_EARTH_KM = 6378.137
-J2_EARTH = 1.08262668e-3
-OMEGA_EARTH_RAD_S = 7.2921158553e-5
 
 CONTINUOUS_THRUST_ORBIT_HISTORY_COLUMNS = [
     "elapsed_time_s",

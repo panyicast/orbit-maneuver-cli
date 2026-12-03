@@ -22,7 +22,7 @@ import threading
 import time
 import traceback
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -31,11 +31,22 @@ ENGINE_CLI = ROOT_DIR / "engine" / "engine_cli.py"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 RUNS_DIR = Path(__file__).resolve().parent / "runs"
 
+_MAX_JSON_BODY_BYTES = 32 * 1024 * 1024
+_MAX_ORBIT_HISTORY_POINTS = 20000
+
+
+class PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds _MAX_JSON_BODY_BYTES."""
+
 
 def _find_python_exe() -> str:
-    venv_py = ROOT_DIR / ".venv" / "Scripts" / "python.exe"
-    if venv_py.is_file():
-        return str(venv_py)
+    for candidate in (
+        ROOT_DIR / ".venv" / "Scripts" / "python.exe",
+        ROOT_DIR / ".venv" / "bin" / "python",
+        ROOT_DIR / ".venv" / "bin" / "python3",
+    ):
+        if candidate.is_file():
+            return str(candidate)
     return sys.executable
 
 
@@ -136,25 +147,58 @@ class EngineBridge:
                     diag = msg.get("diagnostics") if isinstance(msg.get("diagnostics"), dict) else None
                     raise EngineCallError(str(err), str(tb), diag)
 
+    @staticmethod
+    def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except Exception:
+                    pass
+
     def _restart(self) -> None:
-        if self._proc is not None:
+        proc = self._proc
+        self._proc = None
+        if proc is not None:
             try:
-                self._proc.terminate()
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
             except Exception:
                 pass
-            self._proc = None
+            finally:
+                self._close_proc_pipes(proc)
 
     def shutdown(self) -> None:
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None:
-                try:
-                    assert self._proc.stdin is not None
-                    self._proc.stdin.write(json.dumps({"command": "shutdown", "payload": {}}) + "\n")
-                    self._proc.stdin.flush()
-                    self._proc.wait(timeout=3)
-                except Exception:
-                    self._proc.terminate()
+            proc = self._proc
             self._proc = None
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        assert proc.stdin is not None
+                        proc.stdin.write(json.dumps({"command": "shutdown", "payload": {}}) + "\n")
+                        proc.stdin.flush()
+                        proc.wait(timeout=3)
+                except Exception:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        except Exception:
+                            pass
+                finally:
+                    self._close_proc_pipes(proc)
 
 
 class EngineCallError(RuntimeError):
@@ -226,6 +270,21 @@ def _sanitize_filename_token(value: Any, default: str) -> str:
     if not cleaned or ".." in cleaned:
         return default
     return cleaned[:64]
+
+
+def _build_content_disposition(filename: str) -> str:
+    """Build an RFC 6266 / RFC 5987 safe Content-Disposition attachment header."""
+    clean = str(filename or "download").replace("\r", "").replace("\n", "").strip()
+    if not clean:
+        clean = "download"
+    ascii_fallback = "".join(
+        ch if (32 <= ord(ch) < 127 and ch not in ('"', "\\", ";", "/")) else "_"
+        for ch in clean
+    ).strip(" .")
+    if not ascii_fallback:
+        ascii_fallback = "download"
+    encoded_utf8 = quote(clean, safe="")
+    return f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}"
 
 
 def _read_orbit_history_compact(csv_path: Path, max_points: int = 1200) -> dict[str, Any]:
@@ -427,7 +486,17 @@ class OrbitWebHandler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or "0")
+        raw_len = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_len)
+        except ValueError as exc:
+            raise ValueError(f"Invalid Content-Length header: {raw_len!r}") from exc
+        if length < 0:
+            raise ValueError("Content-Length cannot be negative.")
+        if length > _MAX_JSON_BODY_BYTES:
+            raise PayloadTooLargeError(
+                f"请求体过大 ({length} bytes)，超过最大限制 {_MAX_JSON_BODY_BYTES} bytes。"
+            )
         raw = self.rfile.read(length) if length > 0 else b"{}"
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
@@ -456,7 +525,12 @@ class OrbitWebHandler(BaseHTTPRequestHandler):
 
             if path == "/api/orbit-history":
                 raw_path = (qs.get("path") or [""])[0]
-                max_pts = int((qs.get("max_points") or ["1200"])[0])
+                raw_max_pts = (qs.get("max_points") or ["1200"])[0]
+                try:
+                    max_pts = max(200, min(_MAX_ORBIT_HISTORY_POINTS, int(raw_max_pts)))
+                except ValueError:
+                    self._send_json({"ok": False, "error": f"无效的 max_points 参数: {raw_max_pts!r}"}, status=400)
+                    return
                 csv_p = Path(raw_path).expanduser().resolve()
                 if not _is_safe_artifact_path(csv_p):
                     self._send_json({"ok": False, "error": "拒绝访问工作区外的路径"}, status=403)
@@ -475,7 +549,7 @@ class OrbitWebHandler(BaseHTTPRequestHandler):
                 ctype = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", ctype)
-                self.send_header("Content-Disposition", f'attachment; filename="{target.name}"')
+                self.send_header("Content-Disposition", _build_content_disposition(target.name))
                 self.send_header("Content-Length", str(len(content)))
                 self.end_headers()
                 self.wfile.write(content)
@@ -520,6 +594,9 @@ class OrbitWebHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "Missing command"}, status=400)
                 return
             prepared = _prepare_command_payload(command, payload)
+        except PayloadTooLargeError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=413)
+            return
         except PermissionError as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=403)
             return

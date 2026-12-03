@@ -8,13 +8,15 @@ from typing import SupportsFloat
 
 import numpy as np
 
+from smart.constants import (
+    EARTH_FLATTENING as _EARTH_FLATTENING,
+    OMEGA_EARTH_RAD_S as _OMEGA_EARTH_RAD_S,
+    R_EARTH_M as _EARTH_RADIUS_M,
+)
 from smart.logging import get_logger
 from smart.services.spice_service import SpiceKernelManager, default_local_kernel_roots
 
 _log = get_logger(__name__)
-
-_EARTH_RADIUS_M = 6_378_140.0
-_EARTH_FLATTENING = 1.0 / 298.257223563
 
 
 @dataclass(frozen=True)
@@ -138,7 +140,7 @@ def ecef_state_from_eci(
         ],
         dtype=np.float64,
     )
-    omega_vec = np.asarray([0.0, 0.0, 7.2921150e-5], dtype=np.float64)
+    omega_vec = np.asarray([0.0, 0.0, _OMEGA_EARTH_RAD_S], dtype=np.float64)
     position_eci = np.asarray(position_eci_m, dtype=np.float64)
     velocity_eci = np.asarray(velocity_eci_m_s, dtype=np.float64)
     position_ecef = rotation @ position_eci

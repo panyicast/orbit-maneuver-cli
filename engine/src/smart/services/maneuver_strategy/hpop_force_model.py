@@ -13,6 +13,7 @@ Zero dependency on ``pyshtools`` (Python 3.8 / Win7 / PyInstaller compatible), a
 
 from __future__ import annotations
 
+from functools import lru_cache
 import math
 from pathlib import Path
 from typing import Any
@@ -25,22 +26,24 @@ from smart.services.spice_service import (
     default_local_kernel_roots,
     spice_safe_path,
 )
+from .constants import (
+    MU_EARTH_KM3_S2,
+    MU_EARTH_M3_S2,
+    OMEGA_EARTH_RAD_S,
+    R_EARTH_KM,
+    R_EARTH_M,
+)
 from .egm2008_coeffs import EGM2008_MAX_DEGREE, get_egm2008_cs
 
 # ---------------------------------------------------------------------------
-# Physical constants (matched to STK simpleHPOP / force_model.py)
+# Physical constants (Earth constants imported from .constants single source)
 # ---------------------------------------------------------------------------
-MU_EARTH_M3_S2 = 398600.4418e9
-MU_EARTH_KM3_S2 = 398600.4418
-R_EARTH_M = 6378137.0
-R_EARTH_KM = 6378.137
 R_MOON_M = 1737400.0
 R_SUN_M = 695508000.0
 AU_M = 149597870700.0
 S0_W_M2 = 1365.077876072655
 C_LIGHT_M_S = 299792458.0
 P_SRP_PA = S0_W_M2 / C_LIGHT_M_S
-OMEGA_EARTH_RAD_S = 7.2921159e-5
 GM_SUN_M3_S2 = 1.327122e20
 GM_MOON_M3_S2 = 4.9028003055554e12
 
@@ -76,11 +79,8 @@ _HPOP_SPICE_LOADED = False
 _HPOP_KERNEL_DIR: Path | None = None
 _SPICE_MOD: Any = None
 _ROT_CACHE_STEP_S = 600.0
-_ROT_BUCKET_CACHE: dict[int, tuple[float, float, tuple[float, ...], tuple[float, ...], tuple[float, ...]]] = {}
-_BODY_GEOMETRY_CACHE: dict[
-    tuple[int, int],
-    tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float],
-] = {}
+_ROT_BUCKET_CACHE_MAXSIZE = 8192
+_BODY_GEOMETRY_CACHE_MAXSIZE = 16384
 _PINES_TABLES_CACHE: dict[
     int,
     tuple[
@@ -427,26 +427,12 @@ def egm2008_accel_itrf_m_s2(
     return np.array([ax, ay, az], dtype=np.float64)
 
 
-def _third_body_geom_tuple(
-    epoch_et: float,
-    body_cache_step_s: float,
+def _compute_third_body_geom_at_et(
+    sample_et: float,
 ) -> tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float]:
-    """Return cached (sx, sy, sz, inv_rs3, shx, shy, shz, mx, my, mz, inv_rm3, mhx, mhy, mhz) in meters."""
     if _SPICE_MOD is None:
         ensure_hpop_spice_loaded()
     spice = _SPICE_MOD
-
-    step_int = int(round(body_cache_step_s))
-    if step_int > 0:
-        bucket = int(math.floor(epoch_et / float(step_int)))
-        key = (step_int, bucket)
-        cached = _BODY_GEOMETRY_CACHE.get(key)
-        if cached is not None:
-            return cached
-        sample_et = (bucket + 0.5) * float(step_int)
-    else:
-        key = None
-        sample_et = epoch_et
 
     r_sun_km, _ = spice.spkez(_SPICE_SUN_ID, sample_et, "J2000", "NONE", _SPICE_EARTH_ID)
     r_moon_km, _ = spice.spkez(_SPICE_MOON_ID, sample_et, "J2000", "NONE", _SPICE_EARTH_ID)
@@ -468,10 +454,28 @@ def _third_body_geom_tuple(
     inv_sm = 1.0 / d_sm if d_sm > 1.0e-6 else 0.0
     mhx, mhy, mhz = smx * inv_sm, smy * inv_sm, smz * inv_sm
 
-    geom = (sx, sy, sz, inv_rs3, shx, shy, shz, mx, my, mz, inv_rm3, mhx, mhy, mhz)
-    if key is not None:
-        _BODY_GEOMETRY_CACHE[key] = geom
-    return geom
+    return (sx, sy, sz, inv_rs3, shx, shy, shz, mx, my, mz, inv_rm3, mhx, mhy, mhz)
+
+
+@lru_cache(maxsize=_BODY_GEOMETRY_CACHE_MAXSIZE)
+def _cached_body_geometry_bucket(
+    step_int: int,
+    bucket: int,
+) -> tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float]:
+    sample_et = (bucket + 0.5) * float(step_int)
+    return _compute_third_body_geom_at_et(sample_et)
+
+
+def _third_body_geom_tuple(
+    epoch_et: float,
+    body_cache_step_s: float,
+) -> tuple[float, float, float, float, float, float, float, float, float, float, float, float, float, float]:
+    """Return cached (sx, sy, sz, inv_rs3, shx, shy, shz, mx, my, mz, inv_rm3, mhx, mhy, mhz) in meters."""
+    step_int = int(round(body_cache_step_s))
+    if step_int > 0:
+        bucket = int(math.floor(epoch_et / float(step_int)))
+        return _cached_body_geometry_bucket(step_int, bucket)
+    return _compute_third_body_geom_at_et(epoch_et)
 
 
 def active_earth_fixed_frame_at_et(epoch_et: float) -> str:
@@ -486,6 +490,45 @@ def active_earth_fixed_frame_at_et(epoch_et: float) -> str:
         return "IAU_EARTH"
 
 
+@lru_cache(maxsize=_ROT_BUCKET_CACHE_MAXSIZE)
+def _cached_rot_bucket(
+    bucket: int,
+) -> tuple[float, float, tuple[float, ...], tuple[float, ...], tuple[float, ...]]:
+    if _SPICE_MOD is None:
+        ensure_hpop_spice_loaded()
+    spice = _SPICE_MOD
+    et_mid = (bucket + 0.5) * _ROT_CACHE_STEP_S
+    try:
+        sx = spice.sxform("J2000", "ITRF93", et_mid)
+    except Exception:
+        # Outside binary high-precision PCK (earth_latest_high_prec.bpc) coverage:
+        # gracefully fall back to pck00011.tpc IAU_EARTH (~<0.0002 deg polar-motion diff).
+        sx = spice.sxform("J2000", "IAU_EARTH", et_mid)
+    r0 = sx[:3, :3]
+    dr0 = sx[3:, :3]
+    om = dr0 @ r0.T
+    om = 0.5 * (om - om.T)
+    wx, wy, wz = float(om[2, 1]), float(om[0, 2]), float(om[1, 0])
+    w = math.sqrt(wx * wx + wy * wy + wz * wz)
+    if w > 1.0e-15:
+        k_mat = om / w
+        k2 = k_mat @ k_mat
+        a_mat = (np.eye(3) + k2) @ r0
+        b_mat = k_mat @ r0
+        c_mat = -k2 @ r0
+    else:
+        a_mat = r0
+        b_mat = np.zeros((3, 3), dtype=np.float64)
+        c_mat = np.zeros((3, 3), dtype=np.float64)
+    return (
+        et_mid,
+        w,
+        tuple(float(v) for v in a_mat.ravel()),
+        tuple(float(v) for v in b_mat.ravel()),
+        tuple(float(v) for v in c_mat.ravel()),
+    )
+
+
 def j2000_to_itrf93_rot_tuple(
     epoch_et: float,
 ) -> tuple[float, float, float, float, float, float, float, float, float]:
@@ -495,44 +538,7 @@ def j2000_to_itrf93_rot_tuple(
     while avoiding per-step ctypes overhead.
     """
     bucket = int(math.floor(epoch_et / _ROT_CACHE_STEP_S))
-    entry = _ROT_BUCKET_CACHE.get(bucket)
-    if entry is None:
-        if _SPICE_MOD is None:
-            ensure_hpop_spice_loaded()
-        spice = _SPICE_MOD
-        et_mid = (bucket + 0.5) * _ROT_CACHE_STEP_S
-        try:
-            sx = spice.sxform("J2000", "ITRF93", et_mid)
-        except Exception:
-            # Outside binary high-precision PCK (earth_latest_high_prec.bpc) coverage:
-            # gracefully fall back to pck00011.tpc IAU_EARTH (~<0.0002 deg polar-motion diff).
-            sx = spice.sxform("J2000", "IAU_EARTH", et_mid)
-        r0 = sx[:3, :3]
-        dr0 = sx[3:, :3]
-        om = dr0 @ r0.T
-        om = 0.5 * (om - om.T)
-        wx, wy, wz = float(om[2, 1]), float(om[0, 2]), float(om[1, 0])
-        w = math.sqrt(wx * wx + wy * wy + wz * wz)
-        if w > 1.0e-15:
-            k_mat = om / w
-            k2 = k_mat @ k_mat
-            a_mat = (np.eye(3) + k2) @ r0
-            b_mat = k_mat @ r0
-            c_mat = -k2 @ r0
-        else:
-            a_mat = r0
-            b_mat = np.zeros((3, 3), dtype=np.float64)
-            c_mat = np.zeros((3, 3), dtype=np.float64)
-        entry = (
-            et_mid,
-            w,
-            tuple(float(v) for v in a_mat.ravel()),
-            tuple(float(v) for v in b_mat.ravel()),
-            tuple(float(v) for v in c_mat.ravel()),
-        )
-        _ROT_BUCKET_CACHE[bucket] = entry
-
-    et_mid, w, a, b, c = entry
+    et_mid, w, a, b, c = _cached_rot_bucket(bucket)
     th = w * (epoch_et - et_mid)
     st = math.sin(th)
     ct = math.cos(th)

@@ -37,6 +37,7 @@ except OSError:
 import numpy as np  # noqa: E402
 import scipy  # noqa: E402
 
+from smart.constants import R_EARTH_KM  # noqa: E402
 from smart.services.design_maneuver_strategy import (  # noqa: E402
     ContinuousThrustOptimizationResult,
     apply_mission_mode_override,
@@ -675,10 +676,6 @@ def _handle_export_ephemeris(payload: dict[str, Any]) -> dict[str, Any]:
 
     rows = load_orbit_history_rows(orbit_csv)
     for row in rows:
-        if "\ufeffelapsed_time_min" in row and "elapsed_time_min" not in row:
-            row["elapsed_time_min"] = row.pop("\ufeffelapsed_time_min")
-        if "\ufeffelapsed_time_s" in row and "elapsed_time_s" not in row:
-            row["elapsed_time_s"] = row.pop("\ufeffelapsed_time_s")
         if "elapsed_time_s" not in row and "elapsed_time_min" in row:
             row["elapsed_time_s"] = float(row["elapsed_time_min"]) * 60.0
     scenario_epoch_utc = (
@@ -1027,8 +1024,8 @@ def _build_failure_diagnostics(
             if e0 < 0 or e0 >= 1:
                 param_warnings.append(f"初始偏心率 e={e0} 超出椭圆轨道范围 [0, 1)。")
             else:
-                hp0 = a0 * (1.0 - e0) - 6378.14
-                ha0 = a0 * (1.0 + e0) - 6378.14
+                hp0 = a0 * (1.0 - e0) - R_EARTH_KM
+                ha0 = a0 * (1.0 + e0) - R_EARTH_KM
                 snapshot["initial"]["hp_km"] = round(hp0, 2)
                 snapshot["initial"]["ha_km"] = round(ha0, 2)
                 if hp0 < 100.0:

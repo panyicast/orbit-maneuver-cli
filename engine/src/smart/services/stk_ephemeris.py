@@ -10,6 +10,11 @@ from typing import Any
 
 import numpy as np
 
+from smart.constants import (
+    EARTH_FLATTENING as _EARTH_FLATTENING,
+    OMEGA_EARTH_RAD_S as _EARTH_ROTATION_RATE_RAD_S,
+    R_EARTH_M as _EARTH_RADIUS_M,
+)
 from smart.logging import get_logger
 from smart.services.earth_orientation import (
     build_spice_manager_for_earth_orientation,
@@ -21,10 +26,7 @@ from smart.services.spice_service import SpiceKernelManager, default_local_kerne
 
 _log = get_logger(__name__)
 
-_EARTH_ROTATION_RATE_RAD_S = 7.2921150e-5
 _DEFAULT_SCENARIO_EPOCH_UTC = "2024-01-01T00:00:00Z"
-_EARTH_RADIUS_M = 6_378_140.0
-_EARTH_FLATTENING = 1.0 / 298.257223563
 
 
 @dataclass(frozen=True)

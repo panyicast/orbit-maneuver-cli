@@ -8,6 +8,15 @@ import { beijingTextToUtcIso, utcIsoToBeijingText } from "/earth_astro.js";
  * - Quick parameter search & Core/All toggle
  */
 
+export function escHtml(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function getByPath(obj, path) {
   return path.split(".").reduce((cur, k) => (cur && cur[k] !== undefined ? cur[k] : undefined), obj);
 }
@@ -37,9 +46,9 @@ function textField(cfg, path, label, unit = "", placeholder = "") {
   const val = getByPath(cfg, path);
   const display = Array.isArray(val) ? val.join(", ") : (val ?? "");
   return `
-    <div class="field" data-search="${label} ${path}">
-      <label class="field-label"><span>${label}</span><span class="field-unit">${unit}</span></label>
-      <input type="text" data-path="${path}" data-type="${Array.isArray(val) ? "list" : "text"}" value="${String(display).replace(/"/g, "&quot;")}" placeholder="${placeholder}" />
+    <div class="field" data-search="${escHtml(label)} ${escHtml(path)}">
+      <label class="field-label"><span>${escHtml(label)}</span><span class="field-unit">${escHtml(unit)}</span></label>
+      <input type="text" data-path="${escHtml(path)}" data-type="${Array.isArray(val) ? "list" : "text"}" value="${escHtml(display)}" placeholder="${escHtml(placeholder)}" />
     </div>
   `;
 }
@@ -62,9 +71,9 @@ function beijingEpochField(cfg, path, label, placeholder = "2026-05-14 21:09:19"
   const displayBj = utcIsoToBeijingText(rawUtc);
   const utcHint = rawUtc ? `对应 UTC: ${rawUtc}` : "默认按北京时间 (UTC+8) 解析，可省略时区";
   return `
-    <div class="field" data-search="${label} 北京时间 BJT UTC ${path}">
-      <label class="field-label"><span>${label}</span><span class="field-unit" title="${utcHint}">北京时间 UTC+8</span></label>
-      <input type="text" data-bj-path="${path}" value="${String(displayBj).replace(/"/g, "&quot;")}" placeholder="${placeholder}" title="${utcHint}" />
+    <div class="field" data-search="${escHtml(label)} 北京时间 BJT UTC ${escHtml(path)}">
+      <label class="field-label"><span>${escHtml(label)}</span><span class="field-unit" title="${escHtml(utcHint)}">北京时间 UTC+8</span></label>
+      <input type="text" data-bj-path="${escHtml(path)}" value="${escHtml(displayBj)}" placeholder="${escHtml(placeholder)}" title="${escHtml(utcHint)}" />
     </div>
   `;
 }
@@ -116,11 +125,11 @@ function renderInitialStateFields(cfg) {
     return `${common}
       <div class="field" data-search="TLE Line 1 tle_line1">
         <label class="field-label"><span>TLE Line 1</span><span class="field-unit">SGP4 → J2000</span></label>
-        <input type="text" data-path="initial.tle_line1" value="${String(init.tle_line1 || "").replace(/"/g, "&quot;")}" placeholder="1 25544U 98067A   ..." />
+        <input type="text" data-path="initial.tle_line1" value="${escHtml(init.tle_line1 || "")}" placeholder="1 25544U 98067A   ..." />
       </div>
       <div class="field" data-search="TLE Line 2 tle_line2">
         <label class="field-label"><span>TLE Line 2</span><span class="field-unit">TEME→J2000</span></label>
-        <input type="text" data-path="initial.tle_line2" value="${String(init.tle_line2 || "").replace(/"/g, "&quot;")}" placeholder="2 25544  16.5000 ..." />
+        <input type="text" data-path="initial.tle_line2" value="${escHtml(init.tle_line2 || "")}" placeholder="2 25544  16.5000 ..." />
       </div>`;
   }
 
@@ -377,15 +386,15 @@ export function renderConfigPage(container, state, options = {}) {
         <div class="config-page-title-group">
           <div class="config-page-heading">
             <span class="config-page-title">任务参数配置</span>
-            <span class="pill pill-cyan mono">${mode} · ${burnCount > 0 ? `${burnCount}次点火` : "自动次数"}</span>
-            <span class="pill mono">初轨 ${initTypeLabel}</span>
+            <span class="pill pill-cyan mono">${escHtml(mode)} · ${burnCount > 0 ? `${burnCount}次点火` : "自动次数"}</span>
+            <span class="pill mono">初轨 ${escHtml(initTypeLabel)}</span>
             ${perBurnOverrideCount ? `<span class="pill pill-amber mono">独立经度 ${perBurnOverrideCount}次</span>` : ""}
           </div>
           <span class="config-page-sub">统一管理初始轨道、目标约束、推力姿态律、测控经度窗口及 V5.1 底层求解超参，修改后实时同步至全部计算模块。</span>
         </div>
 
         <div class="config-page-toolbar">
-          <input id="param-search-input" class="config-search-input" type="text" placeholder="搜索参数名称或字段名 (如 RAAN, Isp, trim, q_AA)..." value="${String(state.paramSearch || "").replace(/"/g, "&quot;")}" />
+          <input id="param-search-input" class="config-search-input" type="text" placeholder="搜索参数名称或字段名 (如 RAAN, Isp, trim, q_AA)..." value="${escHtml(state.paramSearch || "")}" />
           <div class="segmented">
             <button type="button" data-show-all="0" class="${!showAll ? "active" : ""}">核心参数</button>
             <button type="button" data-show-all="1" class="${showAll ? "active" : ""}">展开全部</button>
@@ -410,7 +419,7 @@ export function renderConfigPage(container, state, options = {}) {
               <div class="param-card">
                 <div class="param-card-head">
                   <span class="param-card-title">任务模式与点火次数</span>
-                  <span class="pill pill-cyan mono">${mode}</span>
+                  <span class="pill pill-cyan mono">${escHtml(mode)}</span>
                 </div>
                 <div class="grid-2">
                   <div class="field" data-search="任务模式 mission_mode">
@@ -456,7 +465,7 @@ export function renderConfigPage(container, state, options = {}) {
                   </div>
                   <div class="field" data-search="卫星名称 satellite_name">
                     <label class="field-label"><span>卫星代号</span></label>
-                    <input type="text" data-runopt="satellite_name" value="${runOpts.satellite_name}" />
+                    <input type="text" data-runopt="satellite_name" value="${escHtml(runOpts.satellite_name)}" />
                   </div>
                 </div>
                 ${toggleField(cfg, "planner.force_user_count", "强制使用指定点火次数", "force_user_count")}
@@ -551,7 +560,7 @@ export function renderConfigPage(container, state, options = {}) {
                 </div>
                 <div class="field" data-search="逐次混配姿态 per_burn_attitude_modes">
                   <label class="field-label"><span>逐次点火混配姿态 (JSON 映射)</span><span class="field-unit">可选</span></label>
-                  <input type="text" data-json-path="engine.per_burn_attitude_modes" value="${perBurnAtt.replace(/"/g, "&quot;")}" placeholder='{"4":"inertial_fixed"}' />
+                  <input type="text" data-json-path="engine.per_burn_attitude_modes" value="${escHtml(perBurnAtt)}" placeholder='{"4":"inertial_fixed"}' />
                 </div>
               </div>
 
@@ -626,12 +635,12 @@ export function renderConfigPage(container, state, options = {}) {
                 </div>
                 <div class="field" data-search="固定近地点目标 fixed_hp_targets_km">
                   <label class="field-label"><span>固定近地点高度目标 (JSON)</span><span class="field-unit">km</span></label>
-                  <input type="text" data-json-path="hard_constraint_planner.fixed_hp_targets_km" value="${fixedHp.replace(/"/g, "&quot;")}" placeholder='{"1": 3933.0}' />
+                  <input type="text" data-json-path="hard_constraint_planner.fixed_hp_targets_km" value="${escHtml(fixedHp)}" placeholder='{"1": 3933.0}' />
                 </div>
                 ${toggleField(cfg, "apsis.allow_off_apsis_burn", "允许偏拱点点火 (满足 RAAN)")}
                 <div class="grid-2">
                   ${numField(cfg, "apsis.off_apsis_max_offset_min", "偏拱点最大偏置", "min", "1")}
-                  <div class="field" data-search="逐次偏拱点偏置 per_burn_apsis_offset_min"><label class="field-label"><span>逐次偏拱点偏置 (JSON)</span><span class="field-unit">min</span></label><input type="text" data-json-path="apsis.per_burn_apsis_offset_min" value="${perBurnOff.replace(/"/g, "&quot;")}" /></div>
+                  <div class="field" data-search="逐次偏拱点偏置 per_burn_apsis_offset_min"><label class="field-label"><span>逐次偏拱点偏置 (JSON)</span><span class="field-unit">min</span></label><input type="text" data-json-path="apsis.per_burn_apsis_offset_min" value="${escHtml(perBurnOff)}" /></div>
                 </div>
               </div>
             </details>
