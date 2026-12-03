@@ -8,10 +8,94 @@
 export const DEG2RAD = Math.PI / 180;
 export const RAD2DEG = 180 / Math.PI;
 export const OMEGA_E_RAD_S = 7.2921158553e-5;
+export const BEIJING_OFFSET_MS = 8 * 3600 * 1000;
 
-/** Compute Julian Date from ISO UTC string + elapsed seconds */
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function pad3(n) {
+  return String(n).padStart(3, "0");
+}
+
+/**
+ * Parse a user-entered timestamp into canonical UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS(.sss)Z`).
+ * - Strings without an explicit timezone suffix are interpreted as Beijing Time (UTC+8).
+ * - Strings with an explicit timezone (`Z`, `+08:00`, `-05:00`, etc.) honor that timezone.
+ * - Returns `""` for empty input, or `null` if invalid.
+ */
+export function beijingTextToUtcIso(rawStr) {
+  if (rawStr === null || rawStr === undefined) return "";
+  const text = String(rawStr).trim();
+  if (!text) return "";
+
+  const hasExplicitTz = /(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(text);
+  let utcMs = NaN;
+
+  if (hasExplicitTz) {
+    const normalized = text.replace(/\//g, "-").replace(" ", "T");
+    utcMs = Date.parse(normalized);
+  } else {
+    const m = text.match(
+      /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2})(?:\.(\d{1,6}))?)?)?$/
+    );
+    if (!m) return null;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = m[4] !== undefined ? Number(m[4]) : 0;
+    const minute = m[5] !== undefined ? Number(m[5]) : 0;
+    const second = m[6] !== undefined ? Number(m[6]) : 0;
+    const fracMs = m[7] ? Number(m[7].slice(0, 3).padEnd(3, "0")) : 0;
+
+    if (
+      month < 1 || month > 12 ||
+      day < 1 || day > 31 ||
+      hour < 0 || hour > 23 ||
+      minute < 0 || minute > 59 ||
+      second < 0 || second > 59
+    ) {
+      return null;
+    }
+    const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second, fracMs));
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day
+    ) {
+      return null;
+    }
+    utcMs = check.getTime() - BEIJING_OFFSET_MS;
+  }
+
+  if (!Number.isFinite(utcMs)) return null;
+  const d = new Date(utcMs);
+  const ms = d.getUTCMilliseconds();
+  const base = `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
+  return ms ? `${base}.${pad3(ms)}Z` : `${base}Z`;
+}
+
+/**
+ * Format a UTC ISO timestamp (or naive Beijing string) into Beijing Time (`YYYY-MM-DD HH:MM:SS`).
+ */
+export function utcIsoToBeijingText(isoStr) {
+  if (isoStr === null || isoStr === undefined) return "";
+  const text = String(isoStr).trim();
+  if (!text) return "";
+  const utcIso = beijingTextToUtcIso(text);
+  if (!utcIso) return text;
+  const utcMs = Date.parse(utcIso);
+  if (!Number.isFinite(utcMs)) return text;
+  const bj = new Date(utcMs + BEIJING_OFFSET_MS);
+  const ms = bj.getUTCMilliseconds();
+  const base = `${bj.getUTCFullYear()}-${pad2(bj.getUTCMonth() + 1)}-${pad2(bj.getUTCDate())} ${pad2(bj.getUTCHours())}:${pad2(bj.getUTCMinutes())}:${pad2(bj.getUTCSeconds())}`;
+  return ms ? `${base}.${pad3(ms)}` : base;
+}
+
+/** Compute Julian Date from ISO UTC (or naive Beijing Time) string + elapsed seconds */
 export function julianDateAt(isoUtc, elapsedSec = 0) {
-  const ms = Date.parse(isoUtc || "2026-05-14T13:09:19Z");
+  const normalizedUtc = beijingTextToUtcIso(isoUtc || "2026-05-14T13:09:19Z") || "2026-05-14T13:09:19Z";
+  const ms = Date.parse(normalizedUtc);
   const baseMs = Number.isFinite(ms) ? ms : Date.UTC(2026, 4, 14, 13, 9, 19);
   return (baseMs + (Number(elapsedSec) || 0) * 1000) / 86400000 + 2440587.5;
 }

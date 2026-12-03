@@ -133,7 +133,8 @@ class EngineBridge:
                         return msg.get("data") or {}
                     err = msg.get("error") or "未知计算错误"
                     tb = msg.get("traceback") or ""
-                    raise EngineCallError(str(err), str(tb))
+                    diag = msg.get("diagnostics") if isinstance(msg.get("diagnostics"), dict) else None
+                    raise EngineCallError(str(err), str(tb), diag)
 
     def _restart(self) -> None:
         if self._proc is not None:
@@ -157,9 +158,15 @@ class EngineBridge:
 
 
 class EngineCallError(RuntimeError):
-    def __init__(self, message: str, traceback_text: str = "") -> None:
+    def __init__(
+        self,
+        message: str,
+        traceback_text: str = "",
+        diagnostics: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.traceback_text = traceback_text
+        self.diagnostics = diagnostics
 
 
 ENGINE = EngineBridge()
@@ -463,7 +470,10 @@ class OrbitWebHandler(BaseHTTPRequestHandler):
                 elapsed_s = round(time.perf_counter() - t0, 3)
                 self._send_json({"ok": True, "elapsed_s": elapsed_s, "data": data})
             except EngineCallError as exc:
-                self._send_json({"ok": False, "error": str(exc), "traceback": exc.traceback_text}, status=400)
+                self._send_json(
+                    {"ok": False, "error": str(exc), "traceback": exc.traceback_text, "diagnostics": exc.diagnostics},
+                    status=400,
+                )
             except Exception as exc:
                 self._send_json({"ok": False, "error": str(exc), "traceback": traceback.format_exc()}, status=500)
             return
@@ -493,9 +503,22 @@ class OrbitWebHandler(BaseHTTPRequestHandler):
                 elapsed_s = round(time.perf_counter() - t0, 3)
                 ev_q.put(("result", {"ok": True, "elapsed_s": elapsed_s, "data": data}))
             except EngineCallError as exc:
-                ev_q.put(("result", {"ok": False, "error": str(exc), "traceback": exc.traceback_text}))
+                elapsed_s = round(time.perf_counter() - t0, 3)
+                ev_q.put(
+                    (
+                        "result",
+                        {
+                            "ok": False,
+                            "elapsed_s": elapsed_s,
+                            "error": str(exc),
+                            "traceback": exc.traceback_text,
+                            "diagnostics": exc.diagnostics,
+                        },
+                    )
+                )
             except Exception as exc:
-                ev_q.put(("result", {"ok": False, "error": str(exc), "traceback": traceback.format_exc()}))
+                elapsed_s = round(time.perf_counter() - t0, 3)
+                ev_q.put(("result", {"ok": False, "elapsed_s": elapsed_s, "error": str(exc), "traceback": traceback.format_exc()}))
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()

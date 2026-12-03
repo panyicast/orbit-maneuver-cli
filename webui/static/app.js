@@ -1,4 +1,5 @@
 import { Orbit3DViewer } from "/orbit3d.js";
+import { beijingTextToUtcIso, utcIsoToBeijingText } from "/earth_astro.js";
 import {
   renderBurnDurationChart,
   renderHpopConvergenceChart,
@@ -42,11 +43,14 @@ const state = {
   replanHistory: [],
   mcResult: null,
   recentRuns: [],
+  failureLogs: [],        // Detailed failure & constraint violation diagnostics
+  selectedLogIndex: 0,
+  activeFailureBanner: null,
 
   // UI sub-states
   vizTab: "3d",           // 3d | evo | 2d | lon
   evoMetric: "a_i",       // a_i | hp_ha | e_m
-  tableTab: "continuous", // continuous | qseq | pulse | checks
+  tableTab: "continuous", // continuous | qseq | pulse | checks | logs
   hpopTableTab: "burns",  // burns | terminal | files
   replanMode: "fault",    // fault | state
   replanTableTab: "burns",// burns | attempts | diag
@@ -180,12 +184,26 @@ async function apiGet(url) {
   return json.data;
 }
 
+function escHtml(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function nowBeijingText() {
+  return utcIsoToBeijingText(new Date().toISOString());
+}
+
 /** Stream CLI command with live SSE progress updates */
 async function runCliStream(command, payload, label = "正在执行计算...") {
   if (state.busy) {
     showToast("已有计算任务正在运行，请稍候完成。", "info");
     return null;
   }
+  const tStart = performance.now();
+  const progressLog = [{ timeBj: nowBeijingText(), pct: 0, message: label }];
   setProgress(true, 6, label);
   try {
     const res = await fetch("/api/run-stream", {
@@ -195,7 +213,15 @@ async function runCliStream(command, payload, label = "正在执行计算...") {
     });
     if (!res.ok) {
       const txt = await res.text();
-      throw new Error(txt || `HTTP ${res.status}`);
+      let parsedErr = null;
+      try { parsedErr = JSON.parse(txt); } catch {}
+      const err = new Error(parsedErr?.error || txt || `HTTP ${res.status}`);
+      err.command = command;
+      err.traceback = parsedErr?.traceback || "";
+      err.diagnostics = parsedErr?.diagnostics || null;
+      err.elapsed_s = Number(((performance.now() - tStart) / 1000).toFixed(2));
+      err.progressLog = progressLog;
+      throw err;
     }
     const reader = res.body.getReader();
     const decoder = new TextDecoder("utf-8");
@@ -222,16 +248,39 @@ async function runCliStream(command, payload, label = "正在执行计算...") {
         if (evName === "progress") {
           const total = Math.max(1, Number(parsed.total) || 1);
           const doneVal = Number(parsed.done) || 0;
-          setProgress(true, (doneVal / total) * 100, parsed.message || label);
+          const pct = Math.max(0, Math.min(100, Math.round((doneVal / total) * 100)));
+          const msg = parsed.message || label;
+          progressLog.push({ timeBj: nowBeijingText(), pct, message: msg });
+          setProgress(true, pct, msg);
         } else if (evName === "result") {
           finalResult = parsed;
         }
       }
     }
 
-    if (!finalResult) throw new Error("未收到引擎最终返回结果");
-    if (!finalResult.ok) throw new Error(finalResult.error || "计算失败");
+    if (!finalResult) {
+      const err = new Error("未收到引擎最终返回结果（连接中断或引擎进程意外退出）");
+      err.command = command;
+      err.elapsed_s = Number(((performance.now() - tStart) / 1000).toFixed(2));
+      err.progressLog = progressLog;
+      throw err;
+    }
+    if (!finalResult.ok) {
+      const err = new Error(finalResult.error || "计算失败");
+      err.command = command;
+      err.traceback = finalResult.traceback || "";
+      err.diagnostics = finalResult.diagnostics || null;
+      err.elapsed_s = finalResult.elapsed_s ?? Number(((performance.now() - tStart) / 1000).toFixed(2));
+      err.progressLog = progressLog;
+      throw err;
+    }
+    finalResult.progressLog = progressLog;
     return finalResult;
+  } catch (err) {
+    if (!err.progressLog) err.progressLog = progressLog;
+    if (err.elapsed_s === undefined) err.elapsed_s = Number(((performance.now() - tStart) / 1000).toFixed(2));
+    if (!err.command) err.command = command;
+    throw err;
   } finally {
     setProgress(false);
   }
@@ -273,14 +322,349 @@ function getActiveBaselineContinuous() {
 }
 
 // ============================================================================
+// Failure & Constraint Violation Analysis Logging
+// ============================================================================
+function buildClientConfigSnapshot(cfg, extra = {}) {
+  const init = cfg?.initial || {};
+  const tgt = cfg?.target || {};
+  const eng = cfg?.engine || {};
+  const lon = cfg?.longitude || {};
+  const bl = cfg?.burn_limit || {};
+  const mode = extra.mission_mode || cfg?.planner?.mission_mode || "auto";
+  const n = cfg?.planner?.maneuver_count_user ?? cfg?.maneuver_count?.user ?? 0;
+  return {
+    mission_mode: mode,
+    maneuver_count_user: n,
+    optimize_mode: extra.optimize_mode || null,
+    hpop_mode: extra.hpop_mode || null,
+    q_sequence_override: extra.q_sequence || null,
+    initial: {
+      state_input_type: init.state_input_type || "keplerian",
+      t0_epoch: init.t0_epoch,
+      m0_kg: init.m0_kg,
+      a_km: init.a_km,
+      e: init.e,
+      i_deg: init.i_deg,
+      lon_node_deg: init.lon_node_deg,
+    },
+    target: {
+      a_km: tgt.a_km,
+      e: tgt.e,
+      i_deg: tgt.i_deg,
+      lon_degE: tgt.lon_degE,
+      raan_constraint_enabled: !!tgt.raan_constraint_enabled,
+      raan_window_deg: tgt.raan_window_deg,
+    },
+    engine: {
+      F_main_N: eng.F_main_N,
+      Isp_main_s: eng.Isp_main_s,
+      attitude_mode: eng.attitude_mode,
+      max_total_burn_time_min: bl.max_total_burn_time_min,
+    },
+    longitude: {
+      planning_window_degE: lon.planning_window_degE,
+      raw_window_degE: lon.raw_window_degE,
+      constraint_mode: lon.constraint_mode,
+      per_burn_windows_degE: lon.per_burn_windows_degE || {},
+    },
+  };
+}
+
+function recordFailureLog(entry) {
+  state.failureLogs.unshift(entry);
+  if (state.failureLogs.length > 20) state.failureLogs.length = 20;
+  state.selectedLogIndex = 0;
+  state.activeFailureBanner = entry;
+}
+
+function recordExceptionFailure(command, title, err, extra = {}) {
+  const diag = err?.diagnostics || null;
+  const entry = {
+    id: `log-${Date.now()}`,
+    severity: "error",
+    kind: "求解异常",
+    command,
+    title,
+    timestampBj: diag?.timestamp_bj || nowBeijingText(),
+    elapsed_s: err?.elapsed_s ?? null,
+    errorType: diag?.error_type || err?.name || "Error",
+    errorMessage: diag?.error_message || err?.message || "未知计算错误",
+    paramWarnings: diag?.param_warnings || [],
+    rootCauses: diag?.root_causes?.length ? diag.root_causes : [err?.message || "求解过程中出现异常中断。"],
+    suggestions: diag?.suggestions?.length
+      ? diag.suggestions
+      : ["检查参数配置中的初轨、目标轨、推进参数与测控经度窗口是否存在物理冲突，或先运行「脉冲规划」定位。"],
+    violationItems: [],
+    details: diag?.details || null,
+    configSnapshot: diag?.config_snapshot || buildClientConfigSnapshot(state.config, extra),
+    progressLog: err?.progressLog || [],
+    traceback: err?.traceback || "",
+  };
+  recordFailureLog(entry);
+  return entry;
+}
+
+function inspectPlanForFailure(planData, res, extra = {}) {
+  const burns = planData?.burns || [];
+  const cfg = state.config || {};
+  const maxDurLim = Number(cfg.burn_limit?.max_total_burn_time_min ?? 90);
+  const warnings = Array.isArray(planData?.warnings) ? planData.warnings : [];
+  const pDiag = planData?.summary?.phase_diagnostics || {};
+  const violations = pDiag.hard_constraint_violations || {};
+  const badDurBurns = burns.filter((b) => b.duration_ok === false || (Number(b.total_burn_time_min) || 0) > maxDurLim + 1e-6);
+  const badLonBurns = burns.filter((b) => b.longitude_ok === false);
+  const hasInfeasible = pDiag.feasible === false || badDurBurns.length > 0 || badLonBurns.length > 0 || warnings.some((w) => String(w).includes("未找到完全满足") || String(w).includes("超限"));
+
+  if (!hasInfeasible) {
+    if (state.activeFailureBanner?.command === "maneuver_plan") state.activeFailureBanner = null;
+    return null;
+  }
+
+  const violationItems = [];
+  const rootCauses = [];
+  const suggestions = [];
+
+  if (badDurBurns.length) {
+    badDurBurns.forEach((b) => {
+      violationItems.push({
+        scope: `MV${b.maneuver_index}`,
+        metric: "单次点火时长",
+        actual: `${fmt(b.total_burn_time_min, 2)} min`,
+        limit: `≤ ${fmt(maxDurLim, 1)} min`,
+        excess: `+${fmt((Number(b.total_burn_time_min) || 0) - maxDurLim, 2)} min`,
+      });
+    });
+    rootCauses.push(`脉冲规划存在 ${badDurBurns.length} 次点火预估时长超出单次最大时长上限 (${fmt(maxDurLim, 1)} min)。`);
+    suggestions.push("适当增加「指定点火次数 N」（或设为 0 自动推荐），或提高「单次最大时长 / 主发动机推力」。");
+  }
+  if (badLonBurns.length) {
+    const planWin = cfg.longitude?.planning_window_degE || [45, 175];
+    const perBurnWin = cfg.longitude?.per_burn_windows_degE || {};
+    badLonBurns.forEach((b) => {
+      const w = perBurnWin[String(b.maneuver_index)] || planWin;
+      violationItems.push({
+        scope: `MV${b.maneuver_index}`,
+        metric: "测控经度窗口",
+        actual: `${fmt(b.longitude_deg_e, 2)}°E`,
+        limit: `[${w[0]}°, ${w[1]}°]`,
+        excess: "越界",
+      });
+    });
+    rootCauses.push(`脉冲规划存在 ${badLonBurns.length} 次点火落点超出测控经度窗口限制。`);
+    suggestions.push("检查「测控经度窗口」及逐次独立经度范围是否过窄，或清空指定的 q_AA/q_AP 让引擎自动搜索相位。");
+  }
+  Object.entries(violations).forEach(([k, v]) => {
+    if (Number(v) > 1e-6) {
+      violationItems.push({ scope: "终端/全局", metric: k, actual: `违约量 ${fmt(v, 4)}`, limit: "≤ 0", excess: fmt(v, 4) });
+    }
+  });
+  warnings.forEach((w) => rootCauses.push(String(w)));
+  if (!suggestions.length) {
+    suggestions.push("查看下方违约项并适当放宽对应约束，或调整点火次数 / 经度窗口后重新规划。");
+  }
+
+  const entry = {
+    id: `log-${Date.now()}`,
+    severity: "warning",
+    kind: "约束未通过",
+    command: "maneuver_plan",
+    title: "脉冲规划未完全满足硬约束（已返回最小违约量候选）",
+    timestampBj: nowBeijingText(),
+    elapsed_s: res?.elapsed_s ?? null,
+    errorType: "HardConstraintViolation",
+    errorMessage: warnings[0] || `共发现 ${violationItems.length} 项硬约束超限`,
+    paramWarnings: [],
+    rootCauses,
+    suggestions,
+    violationItems,
+    details: { phase: "pulse_plan", feasible: pDiag.feasible, hard_constraint_violations: violations },
+    configSnapshot: buildClientConfigSnapshot(cfg, extra),
+    progressLog: res?.progressLog || [],
+    traceback: "",
+  };
+  recordFailureLog(entry);
+  return entry;
+}
+
+function inspectOptimizeForFailure(optData, res, extra = {}) {
+  const cont = optData?.hpop?.continuous_result || optData?.continuous_result || null;
+  if (!cont || cont.hard_constraint_passed) {
+    state.activeFailureBanner = null;
+    return null;
+  }
+
+  const cfg = state.config || {};
+  const tgt = cfg.target || {};
+  const tol = cfg.terminal_tolerance || {};
+  const burns = cont.parameters || [];
+  const lastBurn = burns.length ? burns[burns.length - 1] : null;
+  const maxDurLim = Number(cfg.burn_limit?.max_total_burn_time_min ?? 90);
+  const planWin = cfg.longitude?.planning_window_degE || [45, 175];
+  const perBurnWin = cfg.longitude?.per_burn_windows_degE || {};
+  const failedList = Array.isArray(cont.failed_constraints) ? cont.failed_constraints : [];
+
+  const violationItems = [];
+  const rootCauses = [];
+  const suggestions = [];
+
+  burns.forEach((b) => {
+    const dur = Number(b.total_burn_time_min) || 0;
+    if (b.duration_ok === false || dur > maxDurLim + 1e-6) {
+      violationItems.push({
+        scope: `MV${b.maneuver_index}`,
+        metric: "单次燃烧时长",
+        actual: `${fmt(dur, 2)} min`,
+        limit: `≤ ${fmt(maxDurLim, 1)} min`,
+        excess: `+${fmt(dur - maxDurLim, 2)} min`,
+      });
+    }
+    if (b.longitude_ok === false) {
+      const w = perBurnWin[String(b.maneuver_index)] || planWin;
+      violationItems.push({
+        scope: `MV${b.maneuver_index}`,
+        metric: "关机/弧段经度",
+        actual: `${fmt(b.cutoff_longitude_deg_e, 2)}°E`,
+        limit: `[${w[0]}°, ${w[1]}°]`,
+        excess: "越界",
+      });
+    }
+  });
+
+  if (lastBurn) {
+    const da = Number(lastBurn.post_a_km) - Number(tgt.a_km);
+    const tolA = Number(tol.a_km ?? 2.0);
+    if (Math.abs(da) > tolA) {
+      violationItems.push({ scope: "终端轨道", metric: "半长轴偏差 Δa", actual: `${da >= 0 ? "+" : ""}${fmt(da, 3)} km`, limit: `±${tolA} km`, excess: `${fmt(Math.abs(da) - tolA, 3)} km` });
+    }
+    const eVal = Number(lastBurn.post_e);
+    const tolE = Number(tol.e ?? 0.0005);
+    if (eVal > tolE) {
+      violationItems.push({ scope: "终端轨道", metric: "终端偏心率 e", actual: fmt(eVal, 5), limit: `≤ ${tolE}`, excess: `+${fmt(eVal - tolE, 5)}` });
+    }
+    const di = Number(lastBurn.post_i_deg) - Number(tgt.i_deg);
+    const tolI = Number(tol.i_deg ?? 0.02);
+    if (Math.abs(di) > tolI) {
+      violationItems.push({ scope: "终端轨道", metric: "倾角偏差 Δi", actual: `${di >= 0 ? "+" : ""}${fmt(di, 4)}°`, limit: `±${tolI}°`, excess: `${fmt(Math.abs(di) - tolI, 4)}°` });
+    }
+    const dlon = Number(lastBurn.cutoff_longitude_deg_e) - Number(tgt.lon_degE);
+    const tolLon = Number(tol.lon_deg ?? 0.05);
+    if (Math.abs(dlon) > tolLon) {
+      violationItems.push({ scope: "终端轨道", metric: "定点经度偏差 Δλ", actual: `${dlon >= 0 ? "+" : ""}${fmt(dlon, 4)}°`, limit: `±${tolLon}°`, excess: `${fmt(Math.abs(dlon) - tolLon, 4)}°` });
+    }
+  }
+
+  if (failedList.length) {
+    rootCauses.push(`连续推力优化已收敛出轨迹，但以下硬约束未通过：${failedList.join("、")}。`);
+  }
+  const failedTxt = failedList.join(" ");
+  if (failedTxt.includes("时长")) {
+    suggestions.push("单次点火时长超限：建议增加「指定点火次数 N」、调高「单次最大时长」或确认主推力与初始质量设置。");
+  }
+  if (failedTxt.includes("经度")) {
+    suggestions.push("经度窗口超限：检查逐次独立经度覆盖（MV1~MVN）或全局规划窗口，或在「候选 q 序列对比」中选用其他相位序列。");
+  }
+  if (failedTxt.includes("半长轴") || failedTxt.includes("偏心率") || failedTxt.includes("倾角") || failedTxt.includes("终端")) {
+    suggestions.push("终端精度偏差：可缩小「连续推力时间步长」、勾选标准转移「赤道圆化修圆」，或切换「优化范围 = global_q」参与多 q 竞争。");
+  }
+  if (failedTxt.includes("RAAN")) {
+    suggestions.push("终端 RAAN 超限：适当放宽 RAAN 窗口，或在高级参数中启用「允许偏拱点点火」。");
+  }
+  if (!suggestions.length) {
+    suggestions.push("对照下方违约明细与「候选 q 序列对比」表，微调约束边界或切换优化范围后重试。");
+  }
+
+  const evals = cont.q_sequence_evaluations || optData?.q_sequence_evaluations || [];
+  const entry = {
+    id: `log-${Date.now()}`,
+    severity: "warning",
+    kind: "硬约束未通过",
+    command: "maneuver_optimize",
+    title: "连续推力优化完成但硬约束未全部通过",
+    timestampBj: nowBeijingText(),
+    elapsed_s: res?.elapsed_s ?? null,
+    errorType: "HardConstraintFailed",
+    errorMessage: `未通过约束项：${failedList.join("；") || "详见违约明细"}`,
+    paramWarnings: [],
+    rootCauses,
+    suggestions,
+    violationItems,
+    details: {
+      phase: "continuous_thrust_optimization",
+      selected_q_sequence: cont.selected_q_sequence,
+      evaluated_q_count: evals.length,
+      failed_constraints: failedList,
+    },
+    configSnapshot: buildClientConfigSnapshot(cfg, extra),
+    progressLog: res?.progressLog || [],
+    traceback: "",
+  };
+  recordFailureLog(entry);
+  return entry;
+}
+
+function formatFailureLogAsText(entry) {
+  if (!entry) return "";
+  const lines = [
+    `============================================================`,
+    `SMART Orbit CLI 失败原因分析日志`,
+    `============================================================`,
+    `任务阶段 : ${entry.title} (${entry.command})`,
+    `诊断类型 : ${entry.kind} [${entry.errorType}]`,
+    `发生时间 : ${entry.timestampBj} (北京时间 UTC+8)`,
+    `执行耗时 : ${entry.elapsed_s !== null && entry.elapsed_s !== undefined ? `${entry.elapsed_s} s` : "—"}`,
+    ``,
+    `[核心错误信息]`,
+    entry.errorMessage,
+  ];
+  if (entry.paramWarnings?.length) {
+    lines.push("", "[参数体检预警]");
+    entry.paramWarnings.forEach((w, i) => lines.push(`  ${i + 1}. ${w}`));
+  }
+  if (entry.rootCauses?.length) {
+    lines.push("", "[失败原因分析]");
+    entry.rootCauses.forEach((c, i) => lines.push(`  ${i + 1}. ${c}`));
+  }
+  if (entry.suggestions?.length) {
+    lines.push("", "[排查与调参建议]");
+    entry.suggestions.forEach((s, i) => lines.push(`  - ${s}`));
+  }
+  if (entry.violationItems?.length) {
+    lines.push("", "[违约明细]");
+    entry.violationItems.forEach((v) => lines.push(`  - [${v.scope}] ${v.metric}: 实测 ${v.actual} | 要求 ${v.limit} | 偏差 ${v.excess}`));
+  }
+  if (entry.details?.failed_candidates?.length) {
+    lines.push("", `[候选 q 序列失败明细 (共 ${entry.details.failed_candidates.length} 组)]`);
+    entry.details.failed_candidates.forEach((fc) => {
+      lines.push(`  - q=${JSON.stringify(fc.q_sequence)} (${fc.stage || "coarse"}): [${fc.error_type || "Error"}] ${fc.error}`);
+    });
+  }
+  if (entry.details?.reason_counts && Object.keys(entry.details.reason_counts).length) {
+    lines.push("", "[候选搜索失败原因分布]");
+    Object.entries(entry.details.reason_counts).forEach(([k, cnt]) => lines.push(`  - ${k}: ${cnt} 次`));
+  }
+  if (entry.progressLog?.length) {
+    lines.push("", "[求解执行阶段日志]");
+    entry.progressLog.forEach((p) => lines.push(`  [${p.timeBj}] (${String(p.pct).padStart(3, " ")}%) ${p.message}`));
+  }
+  if (entry.configSnapshot) {
+    lines.push("", "[本次计算关键参数快照]", JSON.stringify(entry.configSnapshot, null, 2));
+  }
+  if (entry.traceback) {
+    lines.push("", "[原始引擎堆栈 Traceback]", entry.traceback);
+  }
+  return lines.join("\n");
+}
+
+// ============================================================================
 // Actions: CLI Commands
 // ============================================================================
 async function handleRunQSequences() {
+  const payload = {
+    config: state.config,
+    mission_mode: state.config.planner?.mission_mode,
+  };
   try {
-    const res = await runCliStream("maneuver_q_sequences", {
-      config: state.config,
-      mission_mode: state.config.planner?.mission_mode,
-    }, "正在筛选可行相位序列 q...");
+    const res = await runCliStream("maneuver_q_sequences", payload, "正在筛选可行相位序列 q...");
     if (!res) return;
     state.qSequences = res.data.sequences || [];
     state.tableTab = "qseq";
@@ -288,60 +672,82 @@ async function handleRunQSequences() {
     if (state.module !== "strategy") switchModule("strategy");
     else renderCurrentModule();
   } catch (err) {
-    showToast(`q 序列筛选失败：${err.message}`, "err");
+    recordExceptionFailure("maneuver_q_sequences", "可行相位 q 序列筛选失败", err, payload);
+    state.tableTab = "logs";
+    showToast(`q 序列筛选失败：${err.message}（已生成详细分析日志）`, "err");
+    if (state.module !== "strategy") switchModule("strategy");
+    else renderCurrentModule();
   }
 }
 
 async function handleRunPlan(qSeqOverride = null) {
+  const payload = {
+    config: state.config,
+    mission_mode: state.config.planner?.mission_mode,
+  };
+  if (qSeqOverride) payload.q_sequence = qSeqOverride;
   try {
-    const payload = {
-      config: state.config,
-      mission_mode: state.config.planner?.mission_mode,
-    };
-    if (qSeqOverride) payload.q_sequence = qSeqOverride;
     const res = await runCliStream("maneuver_plan", payload, "正在执行 V5.1 脉冲变轨策略规划...");
     if (!res) return;
     state.planResult = res.data;
-    state.tableTab = "pulse";
-    showToast(`脉冲规划完成（${(res.data.burns || []).length} 次变轨，耗时 ${res.elapsed_s}s）`, "ok");
+    const issue = inspectPlanForFailure(res.data, res, payload);
+    state.tableTab = issue ? "logs" : "pulse";
+    showToast(
+      issue
+        ? `脉冲规划完成但存在约束超限（耗时 ${res.elapsed_s}s，已生成分析日志）`
+        : `脉冲规划完成（${(res.data.burns || []).length} 次变轨，耗时 ${res.elapsed_s}s）`,
+      issue ? "info" : "ok"
+    );
     if (state.module !== "strategy") switchModule("strategy");
     else renderCurrentModule();
   } catch (err) {
-    showToast(`脉冲规划失败：${err.message}`, "err");
+    recordExceptionFailure("maneuver_plan", "脉冲变轨策略规划失败", err, payload);
+    state.tableTab = "logs";
+    showToast(`脉冲规划失败：${err.message}（已生成详细分析日志）`, "err");
+    if (state.module !== "strategy") switchModule("strategy");
+    else renderCurrentModule();
   }
 }
 
 async function handleRunOptimize(qSeqOverride = null) {
+  const payload = {
+    config: state.config,
+    mission_mode: state.config.planner?.mission_mode,
+    optimize_mode: qSeqOverride ? "single_q" : state.runOptions.optimize_mode,
+    hpop_mode: state.runOptions.hpop_mode,
+    hpop_config: state.hpopForm,
+    coordinate_system: state.runOptions.coordinate_system,
+    satellite_name: state.runOptions.satellite_name,
+    export_xlsx: state.runOptions.export_xlsx,
+  };
+  if (qSeqOverride) payload.q_sequence = qSeqOverride;
   try {
-    const payload = {
-      config: state.config,
-      mission_mode: state.config.planner?.mission_mode,
-      optimize_mode: qSeqOverride ? "single_q" : state.runOptions.optimize_mode,
-      hpop_mode: state.runOptions.hpop_mode,
-      hpop_config: state.hpopForm,
-      coordinate_system: state.runOptions.coordinate_system,
-      satellite_name: state.runOptions.satellite_name,
-      export_xlsx: state.runOptions.export_xlsx,
-    };
-    if (qSeqOverride) payload.q_sequence = qSeqOverride;
     const res = await runCliStream("maneuver_optimize", payload, "正在执行连续推力变轨优化与星历导出...");
     if (!res) return;
     state.optimizeResult = res.data;
     if (res.data.plan_result) state.planResult = res.data.plan_result;
     if (res.data.hpop) state.hpopResult = res.data.hpop;
-    state.tableTab = "continuous";
 
     const csvPath = res.data.hpop?.artifacts?.orbit_history_csv || res.data.artifacts?.orbit_history_csv;
     if (csvPath) {
       state.ephemForm.orbit_history_csv = csvPath;
       state.orbitHistory = await loadOrbitHistory(csvPath);
     }
-    const passed = res.data.continuous_result?.hard_constraint_passed;
-    showToast(`连续推力优化完成（耗时 ${res.elapsed_s}s · ${passed ? "硬约束全部通过" : "存在约束偏差"}）`, passed ? "ok" : "info");
+    const issue = inspectOptimizeForFailure(res.data, res, payload);
+    state.tableTab = issue ? "logs" : "continuous";
+    const passed = !issue;
+    showToast(
+      `连续推力优化完成（耗时 ${res.elapsed_s}s · ${passed ? "硬约束全部通过" : "存在硬约束未通过，已生成分析日志"}）`,
+      passed ? "ok" : "info"
+    );
     if (state.module !== "strategy") switchModule("strategy");
     else renderCurrentModule();
   } catch (err) {
-    showToast(`连续推力优化失败：${err.message}`, "err");
+    recordExceptionFailure("maneuver_optimize", "连续推力变轨优化失败", err, payload);
+    state.tableTab = "logs";
+    showToast(`连续推力优化失败：${err.message}（已生成详细分析日志）`, "err");
+    if (state.module !== "strategy") switchModule("strategy");
+    else renderCurrentModule();
   }
 }
 
@@ -429,7 +835,13 @@ async function handleRunReplan() {
       curState.tle_line2 = rf.tle_line2;
     }
     payload.current_state = curState;
-    payload.t_current_utc = rf.t_current_utc;
+    const normCurrentUtc = beijingTextToUtcIso(rf.t_current_utc);
+    if (!normCurrentUtc) {
+      showToast("实测历元格式无效，请输入北京时间（如 2026-05-17 20:00:00）。", "err");
+      return;
+    }
+    rf.t_current_utc = normCurrentUtc;
+    payload.t_current_utc = normCurrentUtc;
     payload.remaining_mass_kg = Number(rf.remaining_mass_kg);
     payload.completed_burn_count = Number(rf.completed_burn_count) || 0;
   }
@@ -528,7 +940,13 @@ async function handleExportEphemeris() {
       coordinate_system: state.ephemForm.coordinate_system,
     };
     if (state.ephemForm.scenario_epoch_utc.trim()) {
-      payload.scenario_epoch_utc = state.ephemForm.scenario_epoch_utc.trim();
+      const normEphemUtc = beijingTextToUtcIso(state.ephemForm.scenario_epoch_utc);
+      if (!normEphemUtc) {
+        showToast("覆盖历元格式无效，请输入北京时间（如 2026-05-14 21:09:19）或留空。", "err");
+        return;
+      }
+      state.ephemForm.scenario_epoch_utc = normEphemUtc;
+      payload.scenario_epoch_utc = normEphemUtc;
     }
     const res = await runCliStream("export_ephemeris", payload, "正在生成 STK .e 星历文件...");
     if (!res || !res.data?.ephemeris_path) return;
@@ -734,6 +1152,32 @@ function renderStrategyConfigSummaryBar() {
   `;
 }
 
+function renderFailureBannerHtml() {
+  const b = state.activeFailureBanner;
+  if (!b) return "";
+  const isErr = b.severity === "error";
+  const topHint = (b.paramWarnings?.[0]) || (b.rootCauses?.[0]) || "";
+  return `
+    <div class="failure-banner ${isErr ? "is-error" : "is-warn"}">
+      <div class="failure-banner-main">
+        <div class="failure-banner-head">
+          <span class="pill ${isErr ? "pill-crimson" : "pill-amber"}">${escHtml(b.kind)}</span>
+          <strong>${escHtml(b.title)}</strong>
+          <span class="mono" style="font-size:11px; color:var(--text-muted);">${escHtml(b.timestampBj)}${b.elapsed_s !== null && b.elapsed_s !== undefined ? ` · ${b.elapsed_s}s` : ""}</span>
+        </div>
+        <div class="failure-banner-msg">${escHtml(b.errorMessage)}</div>
+        ${topHint && topHint !== b.errorMessage ? `<div class="failure-banner-hint">原因分析：${escHtml(topHint)}</div>` : ""}
+      </div>
+      <div class="failure-banner-actions">
+        <button type="button" class="btn btn-sm ${isErr ? "btn-crimson" : "btn-cyan"}" id="btn-banner-view-log">查看详细分析日志</button>
+        <button type="button" class="btn btn-sm" id="btn-banner-copy-log">复制日志</button>
+        <button type="button" class="btn btn-sm" id="btn-banner-edit-cfg">前往修改参数</button>
+        <button type="button" class="btn btn-sm" id="btn-banner-dismiss" title="隐藏横幅（日志仍保留在下方标签页）">✕</button>
+      </div>
+    </div>
+  `;
+}
+
 // ============================================================================
 // Module 1: Strategy Planning & Continuous-Thrust Optimization Workbench
 // ============================================================================
@@ -756,6 +1200,9 @@ function renderStrategyModule(stage) {
     <section class="canvas-col">
       <!-- Active Parameter Summary Strip -->
       ${renderStrategyConfigSummaryBar()}
+
+      <!-- Prominent Failure / Constraint Violation Analysis Banner -->
+      ${renderFailureBannerHtml()}
 
       <!-- KPI Summary Strip -->
       <div class="kpi-grid">
@@ -876,7 +1323,7 @@ function renderStrategyModule(stage) {
       </div>
 
       <!-- Bottom Engineering Data Tables -->
-      <div class="card">
+      <div class="card" id="strategy-bottom-card">
         <div class="card-header">
           <div class="tabs">
             <button class="tab-btn ${state.tableTab === "continuous" ? "active" : ""}" data-tbl-tab="continuous">
@@ -890,6 +1337,9 @@ function renderStrategyModule(stage) {
             </button>
             <button class="tab-btn ${state.tableTab === "checks" ? "active" : ""}" data-tbl-tab="checks">
               硬约束核验清单 <span class="tab-count">${buildHardConstraintChecks().length}</span>
+            </button>
+            <button class="tab-btn ${state.tableTab === "logs" ? "active" : ""}" data-tbl-tab="logs">
+              失败原因与诊断日志 <span class="tab-count ${state.failureLogs.length ? "tab-count-alert" : ""}">${state.failureLogs.length}</span>
             </button>
           </div>
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
@@ -908,6 +1358,38 @@ function renderStrategyModule(stage) {
   // Quick jump to dedicated parameter configuration page
   const btnEditCfg = document.getElementById("btn-strategy-edit-config");
   if (btnEditCfg) btnEditCfg.addEventListener("click", () => switchModule("config"));
+
+  // Failure banner actions
+  const btnBannerView = document.getElementById("btn-banner-view-log");
+  if (btnBannerView) {
+    btnBannerView.addEventListener("click", () => {
+      state.tableTab = "logs";
+      state.selectedLogIndex = 0;
+      renderCurrentModule(true);
+      setTimeout(() => document.getElementById("strategy-bottom-card")?.scrollIntoView({ behavior: "smooth", block: "start" }), 30);
+    });
+  }
+  const btnBannerCopy = document.getElementById("btn-banner-copy-log");
+  if (btnBannerCopy) {
+    btnBannerCopy.addEventListener("click", async () => {
+      const txt = formatFailureLogAsText(state.activeFailureBanner);
+      try {
+        await navigator.clipboard.writeText(txt);
+        showToast("已复制完整失败原因分析日志到剪贴板", "ok");
+      } catch {
+        showToast("剪贴板写入受限，请在下方日志页使用「下载 .txt」", "info");
+      }
+    });
+  }
+  const btnBannerEdit = document.getElementById("btn-banner-edit-cfg");
+  if (btnBannerEdit) btnBannerEdit.addEventListener("click", () => switchModule("config"));
+  const btnBannerDismiss = document.getElementById("btn-banner-dismiss");
+  if (btnBannerDismiss) {
+    btnBannerDismiss.addEventListener("click", () => {
+      state.activeFailureBanner = null;
+      renderCurrentModule(true);
+    });
+  }
 
   // Mount Primary Viz (3D or Charts)
   mountStrategyPrimaryViz();
@@ -937,6 +1419,51 @@ function renderStrategyModule(stage) {
   });
   const btnXlsx = document.getElementById("btn-inline-xlsx");
   if (btnXlsx) btnXlsx.addEventListener("click", handleExportXlsx);
+
+  // Failure log panel actions
+  stage.querySelectorAll("[data-log-select]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedLogIndex = Number(btn.dataset.logSelect) || 0;
+      renderCurrentModule(true);
+    });
+  });
+  const btnLogCopy = document.getElementById("btn-log-copy");
+  if (btnLogCopy) {
+    btnLogCopy.addEventListener("click", async () => {
+      const entry = state.failureLogs[state.selectedLogIndex] || state.failureLogs[0];
+      try {
+        await navigator.clipboard.writeText(formatFailureLogAsText(entry));
+        showToast("已复制完整诊断日志到剪贴板", "ok");
+      } catch {
+        showToast("剪贴板写入受限，请点击「下载 .txt」保存日志", "info");
+      }
+    });
+  }
+  const btnLogDl = document.getElementById("btn-log-download");
+  if (btnLogDl) {
+    btnLogDl.addEventListener("click", () => {
+      const entry = state.failureLogs[state.selectedLogIndex] || state.failureLogs[0];
+      if (!entry) return;
+      const blob = new Blob([formatFailureLogAsText(entry)], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `failure_log_${entry.command}_${entry.timestampBj.replace(/[:\s]/g, "-")}.txt`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+  }
+  const btnLogGotoCfg = document.getElementById("btn-log-goto-cfg");
+  if (btnLogGotoCfg) btnLogGotoCfg.addEventListener("click", () => switchModule("config"));
+  const btnLogClear = document.getElementById("btn-log-clear");
+  if (btnLogClear) {
+    btnLogClear.addEventListener("click", () => {
+      state.failureLogs = [];
+      state.selectedLogIndex = 0;
+      state.activeFailureBanner = null;
+      renderCurrentModule(true);
+    });
+  }
 
   // Wire "Adopt q sequence" buttons inside qseq table
   stage.querySelectorAll("[data-adopt-q]").forEach((btn) => {
@@ -1160,6 +1687,10 @@ function renderStrategyTableHtml() {
       </table>`;
   }
 
+  if (state.tableTab === "logs") {
+    return renderFailureLogsHtml();
+  }
+
   // Hard constraint checks
   const checks = buildHardConstraintChecks();
   if (!checks.length) {
@@ -1177,6 +1708,165 @@ function renderStrategyTableHtml() {
       <thead><tr><th>#</th><th class="left">核验项</th><th class="left">约束要求 / 容差</th><th class="left">实测结果</th><th>状态</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`;
+}
+
+function renderFailureLogsHtml() {
+  if (!state.failureLogs.length) {
+    return `<div class="empty-state">当前无失败或约束超限记录。若脉冲规划或连续推力优化出现求解失败、硬约束未通过，系统将在此自动生成详细的失败原因分析日志与调参建议。</div>`;
+  }
+  const idx = Math.min(state.selectedLogIndex, state.failureLogs.length - 1);
+  const entry = state.failureLogs[idx];
+  const isErr = entry.severity === "error";
+  const snap = entry.configSnapshot || {};
+  const init = snap.initial || {};
+  const tgt = snap.target || {};
+  const eng = snap.engine || {};
+  const lon = snap.longitude || {};
+  const perBurnWin = lon.per_burn_windows_degE || {};
+  const perBurnStr = Object.keys(perBurnWin).length
+    ? Object.entries(perBurnWin).map(([k, v]) => `MV${k}:[${v[0]}°,${v[1]}°]`).join(" · ")
+    : "全部继承全局";
+
+  const historyChips = state.failureLogs.length > 1 ? `
+    <div class="failure-history-bar">
+      <span style="font-size:11px; color:var(--text-muted);">历史记录：</span>
+      ${state.failureLogs.map((item, i) => `
+        <button type="button" class="btn btn-sm ${i === idx ? (item.severity === "error" ? "btn-crimson" : "btn-cyan") : ""}" data-log-select="${i}" style="height:24px; font-size:11px;">
+          #${state.failureLogs.length - i} ${escHtml(item.command === "maneuver_plan" ? "脉冲规划" : item.command === "maneuver_optimize" ? "连续推力" : "q筛选")} · ${escHtml(item.timestampBj.slice(11))}
+        </button>
+      `).join("")}
+    </div>
+  ` : "";
+
+  const failedCandidatesHtml = entry.details?.failed_candidates?.length ? `
+    <div class="failure-section">
+      <div class="failure-section-title">各候选 q 序列失败明细（共 ${entry.details.failed_candidates.length} 组）</div>
+      <table class="data-table">
+        <thead><tr><th class="left">候选 q 序列</th><th class="left">阶段</th><th class="left">异常类型</th><th class="left">失败原因</th></tr></thead>
+        <tbody>
+          ${entry.details.failed_candidates.map((fc) => `<tr>
+            <td class="left"><strong>[${(fc.q_sequence || []).join(", ")}]</strong></td>
+            <td class="left">${escHtml(fc.stage || "coarse_60s")}</td>
+            <td class="left">${escHtml(fc.error_type || "Error")}</td>
+            <td class="left text-col" style="white-space:normal; color:#fda4af;">${escHtml(fc.error)}</td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+  ` : "";
+
+  const reasonCountsHtml = entry.details?.reason_counts && Object.keys(entry.details.reason_counts).length ? `
+    <div class="failure-section">
+      <div class="failure-section-title">候选搜索失败原因分布（共测试 ${entry.details.q_candidates_tested ?? "—"} 组 q / ${entry.details.records_count ?? "—"} 个候选）</div>
+      <div style="display:flex; flex-wrap:wrap; gap:6px;">
+        ${Object.entries(entry.details.reason_counts).sort((a, b) => b[1] - a[1]).map(([r, cnt]) => `
+          <span class="pill pill-crimson mono">${escHtml(r)} × ${cnt}</span>
+        `).join("")}
+      </div>
+    </div>
+  ` : "";
+
+  const violationsHtml = entry.violationItems?.length ? `
+    <div class="failure-section">
+      <div class="failure-section-title">逐项硬约束违约明细</div>
+      <table class="data-table">
+        <thead><tr><th class="left">对象</th><th class="left">约束指标</th><th>实测值</th><th>目标/上限</th><th>超限/偏差</th></tr></thead>
+        <tbody>
+          ${entry.violationItems.map((v) => `<tr>
+            <td class="left"><strong>${escHtml(v.scope)}</strong></td>
+            <td class="left text-col">${escHtml(v.metric)}</td>
+            <td style="color:#fbbf24;">${escHtml(v.actual)}</td>
+            <td>${escHtml(v.limit)}</td>
+            <td style="color:#fb7185; font-weight:600;">${escHtml(v.excess)}</td>
+          </tr>`).join("")}
+        </tbody>
+      </table>
+    </div>
+  ` : "";
+
+  return `
+    <div class="failure-log-view">
+      ${historyChips}
+      <div class="failure-log-header ${isErr ? "is-error" : "is-warn"}">
+        <div style="display:flex; flex-direction:column; gap:4px; min-width:0;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span class="pill ${isErr ? "pill-crimson" : "pill-amber"}">${escHtml(entry.kind)}</span>
+            <span style="font-weight:600; font-size:13.5px;">${escHtml(entry.title)}</span>
+            <span class="pill mono">${escHtml(entry.errorType)}</span>
+            <span class="mono" style="font-size:11px; color:var(--text-muted);">${escHtml(entry.timestampBj)} 北京时间${entry.elapsed_s !== null && entry.elapsed_s !== undefined ? ` · 耗时 ${entry.elapsed_s}s` : ""}</span>
+          </div>
+          <div class="failure-core-msg mono">${escHtml(entry.errorMessage)}</div>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; flex-shrink:0;">
+          <button type="button" class="btn btn-sm btn-cyan" id="btn-log-copy">复制完整日志</button>
+          <button type="button" class="btn btn-sm" id="btn-log-download">下载 .txt</button>
+          <button type="button" class="btn btn-sm" id="btn-log-goto-cfg">前往修改参数</button>
+          <button type="button" class="btn btn-sm" id="btn-log-clear">清空日志</button>
+        </div>
+      </div>
+
+      ${entry.paramWarnings?.length ? `
+        <div class="failure-section warn-box">
+          <div class="failure-section-title" style="color:#fbbf24;">参数体检预警（高概率诱因）</div>
+          <ul class="failure-bullet-list">
+            ${entry.paramWarnings.map((w) => `<li>${escHtml(w)}</li>`).join("")}
+          </ul>
+        </div>
+      ` : ""}
+
+      <div class="failure-two-col">
+        <div class="failure-section">
+          <div class="failure-section-title">详细失败原因分析</div>
+          <ol class="failure-bullet-list">
+            ${(entry.rootCauses || []).map((c) => `<li>${escHtml(c)}</li>`).join("")}
+          </ol>
+        </div>
+        <div class="failure-section">
+          <div class="failure-section-title" style="color:#38bdf8;">排查与调参建议</div>
+          <ul class="failure-bullet-list">
+            ${(entry.suggestions || []).map((s) => `<li>${escHtml(s)}</li>`).join("")}
+          </ul>
+        </div>
+      </div>
+
+      ${violationsHtml}
+      ${failedCandidatesHtml}
+      ${reasonCountsHtml}
+
+      <div class="failure-two-col">
+        <div class="failure-section">
+          <div class="failure-section-title">本次计算关键参数快照</div>
+          <div class="failure-kv-grid mono">
+            <div><span class="fk">任务模式 / 次数</span><span class="fv">${escHtml(snap.mission_mode || "auto")} · N=${snap.maneuver_count_user ?? "自动"}${snap.q_sequence_override ? ` · q=[${snap.q_sequence_override}]` : ""}</span></div>
+            <div><span class="fk">初始历元 (BJT)</span><span class="fv">${escHtml(utcIsoToBeijingText(init.t0_epoch) || "—")} (${escHtml(init.state_input_type || "keplerian")})</span></div>
+            <div><span class="fk">初轨 / 质量</span><span class="fv">a=${fmt(init.a_km, 1)} km, e=${fmt(init.e, 4)}, i=${fmt(init.i_deg, 2)}°, m0=${fmt(init.m0_kg, 1)} kg</span></div>
+            <div><span class="fk">目标轨道</span><span class="fv">a*=${fmt(tgt.a_km, 1)} km, e*=${fmt(tgt.e, 4)}, i*=${fmt(tgt.i_deg, 2)}°, λ*=${fmt(tgt.lon_degE, 1)}°E</span></div>
+            <div><span class="fk">主推力 / 时长上限</span><span class="fv">${fmt(eng.F_main_N, 1)} N / ${fmt(eng.Isp_main_s, 1)} s · ≤ ${fmt(eng.max_total_burn_time_min, 1)} min</span></div>
+            <div><span class="fk">经度窗口</span><span class="fv">全局 [${(lon.planning_window_degE || []).join("°, ")}°] (${escHtml(lon.constraint_mode || "impulse_point")})</span></div>
+            <div style="grid-column: 1 / -1;"><span class="fk">逐次独立经度</span><span class="fv">${escHtml(perBurnStr)}</span></div>
+          </div>
+        </div>
+
+        <div class="failure-section">
+          <div class="failure-section-title">求解执行阶段轨迹</div>
+          ${entry.progressLog?.length ? `
+            <div class="failure-trace-list mono">
+              ${entry.progressLog.map((p) => `<div class="failure-trace-row"><span class="ft-time">${escHtml((p.timeBj || "").slice(11))}</span><span class="ft-pct">${p.pct}%</span><span class="ft-msg">${escHtml(p.message)}</span></div>`).join("")}
+            </div>
+          ` : `<div style="font-size:11.5px; color:var(--text-muted);">未记录到中间进度事件（可能在参数初始化阶段即终止）。</div>`}
+        </div>
+      </div>
+
+      ${entry.traceback ? `
+        <details class="accordion">
+          <summary><span>查看底层引擎完整调用堆栈 (Python Traceback)</span><span class="acc-arrow">▶</span></summary>
+          <div class="accordion-body">
+            <pre class="failure-traceback mono">${escHtml(entry.traceback)}</pre>
+          </div>
+        </details>
+      ` : ""}
+    </div>
+  `;
 }
 
 // ============================================================================
@@ -1423,7 +2113,10 @@ function renderReplanModule(stage) {
               <button type="button" data-rs-type="tle" class="${rf.state_input_type === "tle" ? "active" : ""}">TLE</button>
             </div>
             <div class="grid-2">
-              <div class="field"><label class="field-label"><span>实测历元 UTC</span></label><input type="text" data-rf-str="t_current_utc" value="${rf.t_current_utc}" /></div>
+              <div class="field">
+                <label class="field-label"><span>实测历元</span><span class="field-unit" title="${rf.t_current_utc ? `对应 UTC: ${rf.t_current_utc}` : "默认按北京时间 (UTC+8) 解析"}">北京时间 UTC+8</span></label>
+                <input type="text" data-rf-bj="t_current_utc" value="${utcIsoToBeijingText(rf.t_current_utc)}" placeholder="2026-05-17 20:00:00" title="${rf.t_current_utc ? `对应 UTC: ${rf.t_current_utc}` : "默认按北京时间 (UTC+8) 解析"}" />
+              </div>
               <div class="field"><label class="field-label"><span>当前剩余质量</span><span class="field-unit">kg</span></label><input type="number" step="1" data-rf="remaining_mass_kg" value="${rf.remaining_mass_kg}" /></div>
             </div>
             <div class="field"><label class="field-label"><span>已完成点火次数</span></label><input type="number" min="0" max="8" step="1" data-rf="completed_burn_count" value="${rf.completed_burn_count}" /></div>
@@ -1538,7 +2231,7 @@ function renderReplanModule(stage) {
         <div class="banner banner-amber">
           <div class="mono" style="font-size:12px;">
             <strong style="color:#fbbf24;">故障诊断 [${fDiag.fault_type} @ MV${fDiag.fault_burn_index}]</strong> ·
-            故障时刻 ${fDiag.fault_epoch_utc} (${fmt(fDiag.fault_elapsed_min, 1)} min) ·
+            故障时刻 ${utcIsoToBeijingText(fDiag.fault_epoch_utc)} 北京时间 (${fmt(fDiag.fault_elapsed_min, 1)} min) ·
             故障后 a=${fmt(fDiag.post_fault_orbit?.a_km, 1)} km, e=${fmt(fDiag.post_fault_orbit?.e, 4)}, i=${fmt(fDiag.post_fault_orbit?.i_deg, 2)}° ·
             剩余质量 ${fmt(fDiag.post_fault_orbit?.mass_kg, 2)} kg
           </div>
@@ -1556,9 +2249,9 @@ function renderReplanModule(stage) {
           <div class="kpi-sub">${cmp ? `总耗 ${fmt(cmp.replan_total_propellant_kg, 2)} vs 标称 ${fmt(cmp.baseline_total_propellant_kg, 2)}` : "剩余段推进剂"}</div>
         </div>
         <div class="kpi-card">
-          <div class="kpi-label"><span>预计定点到达时刻</span></div>
-          <div class="kpi-value" style="font-size:14px;">${rr?.arrival_utc || "—"}</div>
-          <div class="kpi-sub">${cmp ? `较标称 ${cmp.delta_arrival_hours >= 0 ? "+" : ""}${fmt(cmp.delta_arrival_hours, 2)} h` : "UTC 到达历元"}</div>
+          <div class="kpi-label"><span>预计定点到达时刻</span><span class="mono">UTC+8</span></div>
+          <div class="kpi-value" style="font-size:14px;" title="${rr?.arrival_utc ? `UTC: ${rr.arrival_utc}` : ""}">${rr?.arrival_utc ? utcIsoToBeijingText(rr.arrival_utc) : "—"}</div>
+          <div class="kpi-sub">${cmp ? `较标称 ${cmp.delta_arrival_hours >= 0 ? "+" : ""}${fmt(cmp.delta_arrival_hours, 2)} h` : "北京时间到达历元"}</div>
         </div>
         <div class="kpi-card">
           <div class="kpi-label"><span>恢复方案硬约束</span></div>
@@ -1660,6 +2353,23 @@ function renderReplanModule(stage) {
     el.addEventListener("change", () => {
       rf[el.dataset.rfStr] = el.value;
       if (el.dataset.rfStr === "remaining_burn_count") renderCurrentModule(true);
+    });
+  });
+  stage.querySelectorAll("[data-rf-bj]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const key = el.dataset.rfBj;
+      const utcIso = beijingTextToUtcIso(el.value);
+      if (!utcIso) {
+        el.style.borderColor = "#f43f5e";
+        el.title = "时间格式无效，请输入北京时间（如 2026-05-17 20:00:00）";
+        return;
+      }
+      rf[key] = utcIso;
+      el.value = utcIsoToBeijingText(utcIso);
+      el.style.borderColor = "";
+      el.title = `对应 UTC: ${utcIso}`;
+      const unitEl = el.closest(".field")?.querySelector(".field-unit");
+      if (unitEl) unitEl.title = `对应 UTC: ${utcIso}`;
     });
   });
 
@@ -2024,8 +2734,8 @@ function renderExportsModule(stage) {
               </select>
             </div>
             <div class="field">
-              <label class="field-label"><span>覆盖历元 UTC (可选)</span></label>
-              <input type="text" data-ef="scenario_epoch_utc" value="${ef.scenario_epoch_utc}" placeholder="留空自动推断" />
+              <label class="field-label"><span>覆盖历元 (可选)</span><span class="field-unit" title="${ef.scenario_epoch_utc ? `对应 UTC: ${ef.scenario_epoch_utc}` : "默认按北京时间 (UTC+8) 解析"}">北京时间 UTC+8</span></label>
+              <input type="text" data-ef-bj="scenario_epoch_utc" value="${ef.scenario_epoch_utc ? utcIsoToBeijingText(ef.scenario_epoch_utc) : ""}" placeholder="留空自动推断，如 2026-05-14 21:09:19" title="${ef.scenario_epoch_utc ? `对应 UTC: ${ef.scenario_epoch_utc}` : "默认按北京时间 (UTC+8) 解析"}" />
             </div>
           </div>
           <button class="btn btn-cyan" id="btn-export-ephem" style="width:100%;">生成并下载 STK .e 星历</button>
@@ -2084,6 +2794,30 @@ function renderExportsModule(stage) {
 
   stage.querySelectorAll("[data-ef]").forEach((el) => {
     el.addEventListener("change", () => { ef[el.dataset.ef] = el.value; });
+  });
+  stage.querySelectorAll("[data-ef-bj]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const key = el.dataset.efBj;
+      const trimmed = el.value.trim();
+      if (!trimmed) {
+        ef[key] = "";
+        el.style.borderColor = "";
+        el.title = "默认按北京时间 (UTC+8) 解析";
+        return;
+      }
+      const utcIso = beijingTextToUtcIso(trimmed);
+      if (!utcIso) {
+        el.style.borderColor = "#f43f5e";
+        el.title = "时间格式无效，请输入北京时间（如 2026-05-14 21:09:19）或留空";
+        return;
+      }
+      ef[key] = utcIso;
+      el.value = utcIsoToBeijingText(utcIso);
+      el.style.borderColor = "";
+      el.title = `对应 UTC: ${utcIso}`;
+      const unitEl = el.closest(".field")?.querySelector(".field-unit");
+      if (unitEl) unitEl.title = `对应 UTC: ${utcIso}`;
+    });
   });
   document.getElementById("btn-export-ephem").addEventListener("click", handleExportEphemeris);
   document.getElementById("btn-export-xlsx-center").addEventListener("click", handleExportXlsx);
@@ -2161,6 +2895,14 @@ function loadPreset(key) {
   showToast(`已加载配置预设：${key.toUpperCase()}`, "info");
 }
 
+function normalizeConfigEpochs(cfg) {
+  if (cfg?.initial && typeof cfg.initial.t0_epoch === "string" && cfg.initial.t0_epoch.trim()) {
+    const utcIso = beijingTextToUtcIso(cfg.initial.t0_epoch);
+    if (utcIso) cfg.initial.t0_epoch = utcIso;
+  }
+  return cfg;
+}
+
 function bindGlobalChrome() {
   document.getElementById("btn-toggle-rail").addEventListener("click", () => {
     document.getElementById("nav-rail").classList.toggle("collapsed");
@@ -2184,7 +2926,7 @@ function bindGlobalChrome() {
     const f = fileInp.files?.[0];
     if (!f) return;
     try {
-      const parsed = JSON.parse(await f.text());
+      const parsed = normalizeConfigEpochs(JSON.parse(await f.text()));
       state.config = parsed;
       updateTopBadges();
       renderCurrentModule();
@@ -2221,7 +2963,7 @@ function bindGlobalChrome() {
   });
   document.getElementById("btn-json-apply").addEventListener("click", () => {
     try {
-      state.config = JSON.parse(ta.value);
+      state.config = normalizeConfigEpochs(JSON.parse(ta.value));
       modal.classList.add("hidden");
       updateTopBadges();
       renderCurrentModule();

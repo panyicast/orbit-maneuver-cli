@@ -396,6 +396,7 @@ def run_global_q_competition(
             dict[str, Any],
         ]
     ] = []
+    failed_candidates: list[dict[str, Any]] = []
     total_cands = len(candidates)
     for idx, (q_seq, cand_plan) in enumerate(candidates, start=1):
         if progress_callback is not None:
@@ -411,7 +412,15 @@ def run_global_q_competition(
                 final_step_override_s=60.0,
                 optimization_scope="global_all_q",
             )
-        except Exception:
+        except Exception as exc:
+            failed_candidates.append(
+                {
+                    "q_sequence": [int(v) for v in q_seq],
+                    "stage": "coarse_60s",
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                }
+            )
             continue
         hc = evaluate_continuous_hard_constraints(cfg, fast_opt.parameters, mission_mode=mission_mode)
         term_e = float(fast_opt.parameters[-1].post_e) if fast_opt.parameters else 0.0
@@ -424,7 +433,26 @@ def run_global_q_competition(
         evaluated.append((rank_key, q_seq, cand_plan, fast_opt, hc))
 
     if not evaluated:
-        raise ValueError("全局连续推力优化未能对任何候选 q 序列生成有效解。")
+        sample_summary = "; ".join(
+            f"q={item['q_sequence']}: {item['error']}" for item in failed_candidates[:5]
+        )
+        msg = (
+            f"全局连续推力优化未能对任何候选 q 序列生成有效解"
+            f"（共尝试 {total_cands} 组候选，全部失败）。"
+            + (f" 失败明细: {sample_summary}" if sample_summary else "")
+        )
+        err = ValueError(msg)
+        setattr(
+            err,
+            "failure_details",
+            {
+                "phase": "global_continuous_optimization",
+                "mission_mode": str(mission_mode),
+                "total_candidates": int(total_cands),
+                "failed_candidates": failed_candidates,
+            },
+        )
+        raise err
 
     evaluated.sort(key=lambda item: item[0])
 

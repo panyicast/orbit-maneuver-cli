@@ -7,6 +7,7 @@ Diagnostic logs go exclusively to stderr so stdout stays machine-parseable.
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import math
@@ -915,6 +916,230 @@ def dispatch_request(request: dict[str, Any]) -> dict[str, Any]:
     return _HANDLERS[command](payload)
 
 
+_COMMAND_STAGE_LABELS: dict[str, str] = {
+    "maneuver_plan": "脉冲变轨策略规划",
+    "maneuver_optimize": "连续推力变轨优化",
+    "maneuver_q_sequences": "可行相位 q 序列筛选",
+    "maneuver_hpop_verify": "HPOP 高精度验算",
+    "maneuver_hpop_refine": "HPOP 差分修正精修",
+    "maneuver_replan": "在轨应急重规划",
+    "maneuver_monte_carlo": "蒙特卡洛打靶分析",
+    "export_ephemeris": "STK .e 星历导出",
+    "maneuver_export_xlsx": "策略 Excel 导出",
+}
+
+
+def _safe_float(val: Any) -> float | None:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+
+def _build_failure_diagnostics(
+    command: str,
+    payload: dict[str, Any] | None,
+    exc: Exception,
+) -> dict[str, Any]:
+    """Build structured aerospace engineering failure diagnostics for CLI and WebUI."""
+    now_utc = datetime.now(timezone.utc)
+    now_bj = now_utc + timedelta(hours=8)
+    err_msg = str(exc) or repr(exc)
+    err_lower = err_msg.lower()
+    raw_payload = payload if isinstance(payload, dict) else {}
+    raw_cfg = raw_payload.get("config") if isinstance(raw_payload.get("config"), dict) else {}
+
+    init = raw_cfg.get("initial") if isinstance(raw_cfg.get("initial"), dict) else {}
+    tgt = raw_cfg.get("target") if isinstance(raw_cfg.get("target"), dict) else {}
+    eng = raw_cfg.get("engine") if isinstance(raw_cfg.get("engine"), dict) else {}
+    lon = raw_cfg.get("longitude") if isinstance(raw_cfg.get("longitude"), dict) else {}
+    planner = raw_cfg.get("planner") if isinstance(raw_cfg.get("planner"), dict) else {}
+    mc = raw_cfg.get("maneuver_count") if isinstance(raw_cfg.get("maneuver_count"), dict) else {}
+    bl = raw_cfg.get("burn_limit") if isinstance(raw_cfg.get("burn_limit"), dict) else {}
+    apsis = raw_cfg.get("apsis") if isinstance(raw_cfg.get("apsis"), dict) else {}
+
+    mode = raw_payload.get("mission_mode") or planner.get("mission_mode") or "auto"
+    burn_count = planner.get("maneuver_count_user")
+    if burn_count is None:
+        burn_count = mc.get("user")
+
+    snapshot: dict[str, Any] = {
+        "mission_mode": str(mode),
+        "maneuver_count_user": burn_count,
+        "optimize_mode": raw_payload.get("optimize_mode"),
+        "hpop_mode": raw_payload.get("hpop_mode"),
+        "q_sequence_override": raw_payload.get("q_sequence"),
+        "initial": {
+            "state_input_type": init.get("state_input_type", "keplerian"),
+            "t0_epoch": init.get("t0_epoch"),
+            "m0_kg": _safe_float(init.get("m0_kg")),
+            "a_km": _safe_float(init.get("a_km")),
+            "e": _safe_float(init.get("e")),
+            "i_deg": _safe_float(init.get("i_deg")),
+            "lon_node_deg": _safe_float(init.get("lon_node_deg")),
+        },
+        "target": {
+            "a_km": _safe_float(tgt.get("a_km")),
+            "e": _safe_float(tgt.get("e")),
+            "i_deg": _safe_float(tgt.get("i_deg")),
+            "lon_degE": _safe_float(tgt.get("lon_degE")),
+            "raan_constraint_enabled": bool(tgt.get("raan_constraint_enabled", False)),
+            "raan_window_deg": tgt.get("raan_window_deg"),
+            "raan_delta_constraint_enabled": bool(tgt.get("raan_delta_constraint_enabled", False)),
+            "raan_delta_window_deg": tgt.get("raan_delta_window_deg"),
+        },
+        "engine": {
+            "F_main_N": _safe_float(eng.get("F_main_N")),
+            "Isp_main_s": _safe_float(eng.get("Isp_main_s")),
+            "attitude_mode": eng.get("attitude_mode"),
+            "max_total_burn_time_min": _safe_float(bl.get("max_total_burn_time_min")),
+        },
+        "longitude": {
+            "planning_window_degE": lon.get("planning_window_degE"),
+            "raw_window_degE": lon.get("raw_window_degE"),
+            "constraint_mode": lon.get("constraint_mode"),
+            "per_burn_windows_degE": lon.get("per_burn_windows_degE") or {},
+        },
+    }
+
+    param_warnings: list[str] = []
+    root_causes: list[str] = []
+    suggestions: list[str] = []
+
+    try:
+        # 1. Parameter sanity checks
+        a0 = snapshot["initial"]["a_km"]
+        e0 = snapshot["initial"]["e"]
+        m0 = snapshot["initial"]["m0_kg"]
+        at = snapshot["target"]["a_km"]
+        f_main = snapshot["engine"]["F_main_N"]
+        isp = snapshot["engine"]["Isp_main_s"]
+        max_dur = snapshot["engine"]["max_total_burn_time_min"]
+
+        if m0 is not None and m0 <= 0:
+            param_warnings.append(f"初始质量 m0_kg={m0} 无效（必须大于 0）。")
+        if f_main is not None and f_main <= 0:
+            param_warnings.append(f"主发动机推力 F_main_N={f_main} 无效（必须大于 0）。")
+        if isp is not None and isp <= 0:
+            param_warnings.append(f"主发动机比冲 Isp_main_s={isp} 无效（必须大于 0）。")
+        if snapshot["initial"]["state_input_type"] == "keplerian" and a0 is not None and e0 is not None:
+            if e0 < 0 or e0 >= 1:
+                param_warnings.append(f"初始偏心率 e={e0} 超出椭圆轨道范围 [0, 1)。")
+            else:
+                hp0 = a0 * (1.0 - e0) - 6378.14
+                ha0 = a0 * (1.0 + e0) - 6378.14
+                snapshot["initial"]["hp_km"] = round(hp0, 2)
+                snapshot["initial"]["ha_km"] = round(ha0, 2)
+                if hp0 < 100.0:
+                    param_warnings.append(f"初始近地点高度 Hp={hp0:.1f} km 过低（低于 100 km 大气再入边界）。")
+                if str(mode) in ("supersync_5burn", "supersync_na1p") and at is not None and a0 * (1.0 + e0) <= at:
+                    param_warnings.append(
+                        f"当前模式为超同步 ({mode})，但初始远地点半径 Ra={a0 * (1.0 + e0):.1f} km 未超过目标半长轴 a*={at:.1f} km，建议切换为 auto 或标准转移模式。"
+                    )
+                if str(mode) in ("standard_4burn", "standard_na") and at is not None and a0 * (1.0 + e0) > at + 1500.0:
+                    param_warnings.append(
+                        f"当前模式为标准转移 ({mode})，但初始远地点半径 Ra={a0 * (1.0 + e0):.1f} km 明显高于目标半长轴 a*={at:.1f} km，建议切换为 auto 或超同步模式。"
+                    )
+
+        plan_win = lon.get("planning_window_degE")
+        if isinstance(plan_win, (list, tuple)) and len(plan_win) >= 2:
+            lo_w, hi_w = _safe_float(plan_win[0]), _safe_float(plan_win[1])
+            if lo_w is not None and hi_w is not None:
+                span = hi_w - lo_w if hi_w >= lo_w else (360.0 - lo_w + hi_w)
+                if span < 15.0:
+                    param_warnings.append(f"全局规划经度窗口 [{lo_w}°, {hi_w}°] 宽度仅 {span:.1f}°，极易导致无可行相位 q。")
+
+        per_burn_win = lon.get("per_burn_windows_degE")
+        if isinstance(per_burn_win, dict) and per_burn_win:
+            narrow = []
+            for k, v in per_burn_win.items():
+                if isinstance(v, (list, tuple)) and len(v) >= 2:
+                    lo_b, hi_b = _safe_float(v[0]), _safe_float(v[1])
+                    if lo_b is not None and hi_b is not None:
+                        span_b = hi_b - lo_b if hi_b >= lo_b else (360.0 - lo_b + hi_b)
+                        if span_b < 15.0:
+                            narrow.append(f"MV{k}=[{lo_b}°, {hi_b}°]")
+            if narrow:
+                param_warnings.append(f"逐次独立经度窗口过窄（<15°）：{', '.join(narrow)}。")
+
+        # Rough delta-V vs burn-time capacity check
+        if (
+            a0 is not None and e0 is not None and 0 <= e0 < 1
+            and at is not None and at > 0
+            and m0 is not None and m0 > 0
+            and f_main is not None and f_main > 0
+            and isp is not None and isp > 0
+            and max_dur is not None and max_dur > 0
+            and burn_count is not None and int(burn_count) > 0
+        ):
+            mu = 398600.4418
+            ra0 = a0 * (1.0 + e0)
+            va0 = math.sqrt(max(0.0, mu * (2.0 / ra0 - 1.0 / a0)))
+            vsync = math.sqrt(mu / at)
+            di_rad = math.radians(abs((snapshot["initial"]["i_deg"] or 0.0) - (snapshot["target"]["i_deg"] or 0.0)))
+            dv_est = math.sqrt(max(0.0, va0 * va0 + vsync * vsync - 2.0 * va0 * vsync * math.cos(di_rad))) * 1000.0
+            mdot = f_main / (isp * 9.80665)
+            max_total_s = int(burn_count) * max_dur * 60.0
+            m_min_end = max(m0 * 0.2, m0 - mdot * max_total_s)
+            dv_cap = isp * 9.80665 * math.log(m0 / m_min_end)
+            if dv_cap < dv_est * 0.95:
+                param_warnings.append(
+                    f"推进能力不足预警：{int(burn_count)} 次 × {max_dur:.0f} min 最大理论 ΔV 仅约 {dv_cap:.0f} m/s，低于轨道转移粗估需求 {dv_est:.0f} m/s。"
+                )
+
+        # 2. Pattern-based root cause & suggestion inference
+        if "terminal apogee solve infeasible" in err_lower or "front solve infeasible" in err_lower or "反解" in err_msg:
+            root_causes.append("脉冲边值求解无可行几何解：在当前点火次数、偏航角搜索范围及近地点/尾段约束下，无法将初轨连续衔接至目标轨半长轴、偏心率与倾角。")
+            suggestions.append("检查「任务模式」与初轨是否匹配（超同步 / 标准转移建议设为 auto）。")
+            suggestions.append("适当增加指定点火次数 N（或设为 0 自动推荐），或放宽高级参数中的「固定近地点高度目标 / 尾段定半长轴」。")
+        if "没有生成可传播候选" in err_msg or "未生成可传播候选" in err_msg or "没有成功候选" in err_msg:
+            root_causes.append("所有候选相位圈数 q 组合均未通过轨道传播或约束初筛，未能产出有效脉冲方案。")
+            suggestions.append("核对「测控经度窗口」及逐次点火独立经度范围是否过窄或与目标定点经度冲突，可先清空逐次独立经度测试。")
+            suggestions.append("检查高级参数「指定 q_AA 序列 / q_AP」是否填入了不可行的固定圈数，建议清空让引擎自动搜索。")
+        if "全局连续推力优化未能对任何候选" in err_msg or "连续推力" in err_msg or "熄火目标" in err_msg or "尾段" in err_msg:
+            root_causes.append("连续推力有限推力积分或尾段打靶收敛失败：通常由单次燃烧弧段过长（重力损耗过大）、脉冲初值边缘可行、或逐次经度/时长约束过紧引起。")
+            suggestions.append("先点击顶部「脉冲规划」确认脉冲方案是否本身已存在时长/经度越界。")
+            suggestions.append("适当放宽「单次最大时长」、增加点火次数 N，或将「优化范围」切回 global_q 并增大「全局竞争最大 q 数」。")
+        if "经度" in err_msg or "longitude" in err_lower or "window" in err_lower:
+            root_causes.append("测控经度窗口约束冲突：当前经度走廊或逐次独立经度覆盖无法在允许圈数内命中可行拱点。")
+            suggestions.append("适当放宽规划经度窗口、检查独立经度覆盖（MV1~MVN），或将「经度约束判定模式」从 full_arc 切换为 impulse_point。")
+        if "raan" in err_lower or "升交点" in err_msg:
+            root_causes.append("终端 RAAN / ΔRAAN 窗口约束无法满足：在拱点点火约束下，升交点赤经漂移落点未能进入目标区间。")
+            suggestions.append("放宽 RAAN 窗口范围，或在高级参数中勾选「允许偏拱点点火 (allow_off_apsis_burn)」并增大最大偏置时长。")
+        if "tle" in err_lower or "sgp4" in err_lower or "epoch" in err_lower or "历元" in err_msg or "utc" in err_lower:
+            root_causes.append("初始轨道状态或历元格式解析失败（例如 TLE 行格式错误、历元时间非法或坐标系参数缺失）。")
+            suggestions.append("在「参数配置 → 初始轨道与质量」中核对历元时间（默认北京时间 YYYY-MM-DD HH:MM:SS）及轨道根数/笛卡尔矢量/TLE 两行内容。")
+        if "q_sequence" in err_lower or "q 序列" in err_msg:
+            root_causes.append("用户指定的相位圈数 q 序列长度或格式与当前任务模式/点火次数不匹配。")
+            suggestions.append("清空高级参数中的「指定 q_AA 序列 / q_AP」，或先点击「筛选 q 序列」选择系统推荐的有效序列。")
+        if "spice" in err_lower or "pck" in err_lower or "kernel" in err_lower:
+            root_causes.append("SPICE 历表/地球定向内核加载异常或目标历元超出高精度内核覆盖范围。")
+            suggestions.append("前往「星历与导出中心」检查 SPICE 内核诊断状态，确认内核文件完整。")
+
+        if not root_causes:
+            root_causes.append(f"求解器在「{_COMMAND_STAGE_LABELS.get(command, command)}」阶段抛出 {type(exc).__name__} 异常：{err_msg}")
+        if not suggestions:
+            suggestions.append("对照下方「本次计算关键参数快照」核查刚修改的参数项，可尝试切换回预设配置或先运行「脉冲规划」逐步定位。")
+    except Exception:
+        pass
+
+    details = getattr(exc, "failure_details", None)
+    return {
+        "command": command,
+        "stage_label": _COMMAND_STAGE_LABELS.get(command, command),
+        "error_type": type(exc).__name__,
+        "error_message": err_msg,
+        "timestamp_utc": now_utc.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "timestamp_bj": now_bj.strftime("%Y-%m-%d %H:%M:%S"),
+        "param_warnings": param_warnings,
+        "root_causes": root_causes,
+        "suggestions": suggestions,
+        "details": details if isinstance(details, dict) else None,
+        "config_snapshot": snapshot,
+    }
+
+
 def _run_serve_loop() -> int:
     global _ACTIVE_REQUEST_ID
     while True:
@@ -925,6 +1150,8 @@ def _run_serve_loop() -> int:
         if not raw_stripped:
             continue
         _ACTIVE_REQUEST_ID = None
+        command = ""
+        payload: dict[str, Any] = {}
         try:
             request = json.loads(raw_stripped)
             if not isinstance(request, dict):
@@ -933,6 +1160,7 @@ def _run_serve_loop() -> int:
             if req_id is not None:
                 _ACTIVE_REQUEST_ID = str(req_id)
             command = str(request.get("command") or "").strip()
+            payload = request.get("payload") if isinstance(request.get("payload"), dict) else {}
             if command == "shutdown":
                 _emit({"type": "result", "ok": True, "data": {"shutdown": True}})
                 return 0
@@ -945,6 +1173,7 @@ def _run_serve_loop() -> int:
                     "ok": False,
                     "error": str(exc),
                     "traceback": traceback.format_exc(),
+                    "diagnostics": _build_failure_diagnostics(command, payload, exc),
                 }
             )
         finally:
@@ -961,6 +1190,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.serve:
         return _run_serve_loop()
 
+    command = ""
+    payload: dict[str, Any] = {}
     try:
         if args.request_file:
             raw = Path(args.request_file).read_text(encoding="utf-8")
@@ -971,6 +1202,8 @@ def main(argv: list[str] | None = None) -> int:
         request = json.loads(raw)
         if not isinstance(request, dict):
             raise ValueError("Top-level request must be a JSON object.")
+        command = str(request.get("command") or "").strip()
+        payload = request.get("payload") if isinstance(request.get("payload"), dict) else {}
         data = dispatch_request(request)
         _emit({"type": "result", "ok": True, "data": data})
         return 0
@@ -981,6 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": False,
                 "error": str(exc),
                 "traceback": traceback.format_exc(),
+                "diagnostics": _build_failure_diagnostics(command, payload, exc),
             }
         )
         return 1

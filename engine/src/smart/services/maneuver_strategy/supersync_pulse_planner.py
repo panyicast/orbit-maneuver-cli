@@ -233,11 +233,47 @@ def _plan_v51_hard_constrained(
         records, active_apsis_cache = search_sequences(expanded_config)
         expanded_front_alpha_search = True
     if not records:
-        raise RuntimeError("没有生成可传播候选。")
+        err = RuntimeError(
+            f"超同步脉冲规划未生成可传播候选（已搜索 {len(q_pairs_to_test)} 组 q 候选，均无法建立有效轨道传播链）。"
+        )
+        setattr(
+            err,
+            "failure_details",
+            {
+                "phase": "supersync_pulse_search",
+                "q_candidates_tested": int(len(q_pairs_to_test)),
+                "records_count": 0,
+                "expanded_front_alpha_search": bool(expanded_front_alpha_search),
+            },
+        )
+        raise err
     records.sort(key=lambda rec: _v51_rank_record(config, rec))
     best = records[0]
     if not best.get("success"):
-        raise RuntimeError(str(best.get("reason") or "没有成功候选。"))
+        reason_counts: dict[str, int] = {}
+        for rec in records:
+            if not rec.get("success"):
+                r_txt = str(rec.get("reason") or "unknown")
+                reason_counts[r_txt] = reason_counts.get(r_txt, 0) + 1
+        top_reasons = sorted(reason_counts.items(), key=lambda kv: kv[1], reverse=True)
+        breakdown = "；".join(f"{r} ({c}次)" for r, c in top_reasons[:5])
+        primary_reason = str(best.get("reason") or "没有成功候选")
+        err = RuntimeError(
+            f"超同步脉冲规划失败：{primary_reason}（共评估 {len(records)} 个候选，无可行解；失败分布：{breakdown}）"
+        )
+        setattr(
+            err,
+            "failure_details",
+            {
+                "phase": "supersync_pulse_search",
+                "q_candidates_tested": int(len(q_pairs_to_test)),
+                "records_count": int(len(records)),
+                "expanded_front_alpha_search": bool(expanded_front_alpha_search),
+                "primary_reason": primary_reason,
+                "reason_counts": reason_counts,
+            },
+        )
+        raise err
     off_apsis_search: dict[str, Any] = {"enabled": False}
     best_violations = _v51_feasibility_violations(config, best)
     raan_enabled, _ = _terminal_raan_constraint(config)

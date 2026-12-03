@@ -728,25 +728,101 @@ details.accordion[open] summary .acc-arrow {
 }
 
 /* Longitude Nested Corridor Visualizer in Config */
+.lon-corridor-chart {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 7px 8px 5px;
+  background: rgba(8, 14, 27, 0.72);
+  border: 1px solid var(--border-hairline);
+  border-radius: 7px;
+}
+
+.lon-track-row {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) 88px;
+  align-items: center;
+  gap: 7px;
+}
+
+.lon-track-row.global-only {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.lon-track-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.lon-track-range {
+  font-size: 10px;
+  text-align: right;
+  white-space: nowrap;
+}
+
 .lon-corridor-bar {
   position: relative;
-  height: 28px;
+  height: 24px;
   background: var(--bg-deep);
   border: 1px solid var(--border-hairline);
-  border-radius: 6px;
+  border-radius: 5px;
   overflow: hidden;
+}
+
+.lon-perburn-tracks {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px dashed rgba(50, 68, 104, 0.75);
+}
+
+.lon-track-bar {
+  position: relative;
+  height: 16px;
+  background: var(--bg-deep);
+  border: 1px solid rgba(35, 48, 74, 0.85);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.lon-grid-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(148, 163, 184, 0.14);
+  pointer-events: none;
 }
 
 .lon-band {
   position: absolute;
-  top: 4px;
-  bottom: 4px;
+  top: 3px;
+  bottom: 3px;
   border-radius: 3px;
+}
+
+.lon-track-bar .lon-band {
+  top: 2px;
+  bottom: 2px;
+  border-radius: 2px;
 }
 
 .lon-band-raw { background: rgba(100, 116, 139, 0.28); border: 1px solid rgba(148, 163, 184, 0.35); }
 .lon-band-plan { background: rgba(56, 189, 248, 0.22); border: 1px solid rgba(56, 189, 248, 0.5); }
 .lon-band-margin { background: rgba(16, 185, 129, 0.28); border: 1px solid rgba(16, 185, 129, 0.65); }
+.lon-band-ghost { background: rgba(56, 189, 248, 0.09); border: 1px dashed rgba(56, 189, 248, 0.28); }
+.lon-band-mv { transition: left 0.15s ease, width 0.15s ease; }
+
+.lon-axis-ticks {
+  display: flex;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: var(--text-muted);
+  padding: 0 1px;
+}
 
 /* KPI Strip */
 .kpi-grid {
@@ -1389,6 +1465,229 @@ table.data-table tr.selected-row {
 .config-summary-chip .chip-v {
   color: var(--text-primary);
   font-size: 11.5px;
+}
+
+/* Failure Analysis Banner & Diagnostic Log View */
+.btn-crimson {
+  background: rgba(244, 63, 94, 0.22);
+  border-color: rgba(244, 63, 94, 0.55);
+  color: #fda4af;
+}
+.btn-crimson:hover {
+  background: rgba(244, 63, 94, 0.34);
+  border-color: #fb7185;
+  color: #fff;
+}
+
+.tab-count-alert {
+  background: rgba(244, 63, 94, 0.28) !important;
+  color: #fda4af !important;
+  border: 1px solid rgba(244, 63, 94, 0.5);
+}
+
+.failure-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: var(--radius-lg);
+  border: 1px solid rgba(244, 63, 94, 0.45);
+  background: linear-gradient(90deg, rgba(244, 63, 94, 0.14), rgba(18, 26, 43, 0.92));
+}
+
+.failure-banner.is-warn {
+  border-color: rgba(245, 158, 11, 0.48);
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.14), rgba(18, 26, 43, 0.92));
+}
+
+.failure-banner-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.failure-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+}
+
+.failure-banner-msg {
+  font-size: 12px;
+  color: #fecdd3;
+  word-break: break-word;
+}
+
+.failure-banner.is-warn .failure-banner-msg {
+  color: #fde68a;
+}
+
+.failure-banner-hint {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.failure-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.failure-log-view {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.failure-history-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.failure-log-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(244, 63, 94, 0.1);
+  border: 1px solid rgba(244, 63, 94, 0.35);
+}
+
+.failure-log-header.is-warn {
+  background: rgba(245, 158, 11, 0.1);
+  border-color: rgba(245, 158, 11, 0.38);
+}
+
+.failure-core-msg {
+  font-size: 12px;
+  color: #fda4af;
+  word-break: break-word;
+  line-height: 1.5;
+}
+
+.failure-log-header.is-warn .failure-core-msg {
+  color: #fde68a;
+}
+
+.failure-two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.failure-section {
+  background: rgba(8, 14, 27, 0.65);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+
+.failure-section.warn-box {
+  border-color: rgba(245, 158, 11, 0.42);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.failure-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.failure-bullet-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.failure-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 10px;
+  font-size: 11px;
+}
+
+.failure-kv-grid > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px;
+  border-radius: 5px;
+  background: rgba(18, 26, 43, 0.72);
+  border: 1px solid rgba(35, 48, 74, 0.65);
+}
+
+.failure-kv-grid .fk {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
+.failure-kv-grid .fv {
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.failure-trace-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 180px;
+  overflow-y: auto;
+  font-size: 11px;
+}
+
+.failure-trace-row {
+  display: grid;
+  grid-template-columns: 62px 38px minmax(0, 1fr);
+  gap: 8px;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(18, 26, 43, 0.65);
+}
+
+.failure-trace-row .ft-time { color: var(--text-muted); }
+.failure-trace-row .ft-pct { color: var(--accent-cyan); text-align: right; }
+.failure-trace-row .ft-msg { color: var(--text-secondary); word-break: break-word; }
+
+.failure-traceback {
+  margin: 0;
+  padding: 10px;
+  background: var(--bg-deep);
+  border: 1px solid var(--border-hairline);
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  overflow-x: auto;
+  max-height: 260px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 1020px) {
+  .failure-two-col, .failure-kv-grid { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 1260px) {

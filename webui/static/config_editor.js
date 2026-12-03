@@ -1,3 +1,5 @@
+import { beijingTextToUtcIso, utcIsoToBeijingText } from "/earth_astro.js";
+
 /**
  * Complete Hierarchical Parameter Configuration Renderer.
  * Covers 100% of config.py sections with progressive disclosure:
@@ -55,13 +57,25 @@ function toggleField(cfg, path, label, hint = "") {
   `;
 }
 
+function beijingEpochField(cfg, path, label, placeholder = "2026-05-14 21:09:19") {
+  const rawUtc = getByPath(cfg, path);
+  const displayBj = utcIsoToBeijingText(rawUtc);
+  const utcHint = rawUtc ? `对应 UTC: ${rawUtc}` : "默认按北京时间 (UTC+8) 解析，可省略时区";
+  return `
+    <div class="field" data-search="${label} 北京时间 BJT UTC ${path}">
+      <label class="field-label"><span>${label}</span><span class="field-unit" title="${utcHint}">北京时间 UTC+8</span></label>
+      <input type="text" data-bj-path="${path}" value="${String(displayBj).replace(/"/g, "&quot;")}" placeholder="${placeholder}" title="${utcHint}" />
+    </div>
+  `;
+}
+
 function renderInitialStateFields(cfg) {
   const init = cfg.initial || {};
   const mode = init.state_input_type || "keplerian";
 
   const common = `
     <div class="grid-2">
-      ${textField(cfg, "initial.t0_epoch", "初始历元 UTC", "ISO", "2026-05-14T13:09:19Z")}
+      ${beijingEpochField(cfg, "initial.t0_epoch", "初始历元", "2026-05-14 21:09:19")}
       ${numField(cfg, "initial.m0_kg", "初始质量 m0", "kg", "0.1")}
     </div>
   `;
@@ -128,22 +142,116 @@ function renderInitialStateFields(cfg) {
     </div>`;
 }
 
+const PER_BURN_LON_COLORS = [
+  { fill: "rgba(245, 158, 11, 0.32)", border: "#f59e0b", text: "#fbbf24" },  // amber
+  { fill: "rgba(167, 139, 250, 0.32)", border: "#a78bfa", text: "#c4b5fd" }, // violet
+  { fill: "rgba(244, 114, 182, 0.30)", border: "#f472b6", text: "#f9a8d4" }, // pink
+  { fill: "rgba(34, 211, 238, 0.30)", border: "#22d3ee", text: "#67e8f9" },  // cyan
+  { fill: "rgba(163, 230, 53, 0.28)", border: "#84cc16", text: "#bef264" },  // lime
+  { fill: "rgba(251, 146, 60, 0.32)", border: "#fb923c", text: "#fdba74" },  // orange
+];
+
+function getPerBurnColor(idx) {
+  return PER_BURN_LON_COLORS[(Math.max(1, Number(idx)) - 1) % PER_BURN_LON_COLORS.length];
+}
+
+function lonRangeToSegments(loRaw, hiRaw) {
+  const lo = Number(loRaw);
+  const hi = Number(hiRaw);
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [];
+  if (hi - lo >= 360) return [[0, 360]];
+  const norm = (x) => ((x % 360) + 360) % 360;
+  const a = norm(lo);
+  const b = norm(hi);
+  if (Math.abs(hi - lo) > 1e-6 && Math.abs(a - b) < 1e-6) return [[0, 360]];
+  if (a <= b) return [[a, b]];
+  return [[a, 360], [0, b]];
+}
+
+function renderLonSegmentsHtml(lo, hi, className, inlineStyle = "", title = "") {
+  const segs = lonRangeToSegments(lo, hi);
+  return segs.map(([a, b]) => {
+    const leftPct = Math.max(0, Math.min(100, (a / 360) * 100)).toFixed(2);
+    const widthPct = Math.max(0.8, ((b - a) / 360) * 100).toFixed(2);
+    return `<div class="${className}" style="left:${leftPct}%; width:${widthPct}%; ${inlineStyle}" title="${title}"></div>`;
+  }).join("");
+}
+
 function renderLongitudeBar(lonCfg) {
   const raw = lonCfg?.raw_window_degE || [40, 180];
   const plan = lonCfg?.planning_window_degE || [45, 175];
   const marg = lonCfg?.finite_margin_window_degE || [50, 170];
-  const pct = (v) => `${Math.max(0, Math.min(100, (Number(v) / 360) * 100)).toFixed(1)}%`;
-  const wid = (a, b) => `${Math.max(1, ((Number(b) - Number(a)) / 360) * 100).toFixed(1)}%`;
-  return `
-    <div class="lon-corridor-bar" title="0°E — 360°E 经度嵌套窗口示意">
-      <div class="lon-band lon-band-raw" style="left:${pct(raw[0])}; width:${wid(raw[0], raw[1])};"></div>
-      <div class="lon-band lon-band-plan" style="left:${pct(plan[0])}; width:${wid(plan[0], plan[1])};"></div>
-      <div class="lon-band lon-band-margin" style="left:${pct(marg[0])}; width:${wid(marg[0], marg[1])};"></div>
+  const perBurn = (lonCfg && typeof lonCfg.per_burn_windows_degE === "object" && lonCfg.per_burn_windows_degE)
+    ? lonCfg.per_burn_windows_degE
+    : {};
+
+  const activeEntries = Object.entries(perBurn)
+    .map(([k, v]) => [parseInt(k, 10), v])
+    .filter(([idx, v]) => Number.isFinite(idx) && idx >= 1 && Array.isArray(v) && v.length >= 2)
+    .sort((a, b) => a[0] - b[0]);
+
+  const gridLines = `
+    <div class="lon-grid-tick" style="left:25%;"></div>
+    <div class="lon-grid-tick" style="left:50%;"></div>
+    <div class="lon-grid-tick" style="left:75%;"></div>
+  `;
+
+  const perBurnRowsHtml = activeEntries.length ? `
+    <div class="lon-perburn-tracks">
+      ${activeEntries.map(([idx, win]) => {
+        const col = getPerBurnColor(idx);
+        const lo = Number(win[0]);
+        const hi = Number(win[1]);
+        const title = `MV${idx} 独立经度窗口: [${lo}°E, ${hi}°E]`;
+        return `
+          <div class="lon-track-row" title="${title}">
+            <span class="lon-track-label mono" style="color:${col.text};">MV${idx}</span>
+            <div class="lon-track-bar">
+              ${gridLines}
+              ${renderLonSegmentsHtml(plan[0], plan[1], "lon-band lon-band-ghost", "", `全局规划参考: [${plan[0]}°, ${plan[1]}°]`)}
+              ${renderLonSegmentsHtml(lo, hi, "lon-band lon-band-mv", `background:${col.fill}; border:1px solid ${col.border};`, title)}
+            </div>
+            <span class="lon-track-range mono" style="color:${col.text};">[${lo}°, ${hi}°]</span>
+          </div>
+        `;
+      }).join("")}
     </div>
-    <div style="display:flex; justify-content:space-between; font-size:10px; color:#64748b;" class="mono">
+  ` : "";
+
+  const axisHtml = activeEntries.length ? `
+    <div class="lon-track-row">
+      <span></span>
+      <div class="lon-axis-ticks mono">
+        <span>0°E</span><span>90°E</span><span>180°E</span><span>270°E</span><span>360°E</span>
+      </div>
+      <span></span>
+    </div>
+  ` : `
+    <div class="lon-axis-ticks mono">
+      <span>0°E</span><span>90°E</span><span>180°E</span><span>270°E</span><span>360°E</span>
+    </div>
+  `;
+
+  return `
+    <div class="lon-corridor-chart">
+      <div class="lon-track-row ${activeEntries.length ? "" : "global-only"}">
+        ${activeEntries.length ? `<span class="lon-track-label mono" style="color:#94a3b8;">全局</span>` : ""}
+        <div class="lon-corridor-bar" title="0°E — 360°E 全局经度嵌套窗口示意">
+          ${gridLines}
+          ${renderLonSegmentsHtml(raw[0], raw[1], "lon-band lon-band-raw", "", `原始窗口: [${raw[0]}°E, ${raw[1]}°E]`)}
+          ${renderLonSegmentsHtml(plan[0], plan[1], "lon-band lon-band-plan", "", `规划窗口: [${plan[0]}°E, ${plan[1]}°E]`)}
+          ${renderLonSegmentsHtml(marg[0], marg[1], "lon-band lon-band-margin", "", `有限推力裕度: [${marg[0]}°E, ${marg[1]}°E]`)}
+        </div>
+        ${activeEntries.length ? `<span class="lon-track-range mono" style="color:#38bdf8;">[${plan[0]}°, ${plan[1]}°]</span>` : ""}
+      </div>
+      ${perBurnRowsHtml}
+      ${axisHtml}
+    </div>
+    <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; font-size:10px; color:#64748b;" class="mono">
       <span>原始 [${raw[0]}°, ${raw[1]}°]</span>
       <span style="color:#38bdf8;">规划 [${plan[0]}°, ${plan[1]}°]</span>
       <span style="color:#34d399;">裕度 [${marg[0]}°, ${marg[1]}°]</span>
+      ${activeEntries.length ? `<span style="color:#fbbf24;">独立覆盖 ${activeEntries.length} 次点火</span>` : ""}
     </div>
   `;
 }
@@ -163,15 +271,16 @@ function renderPerBurnLonEditor(cfg, burnCount) {
     const hasOverride = Array.isArray(perBurn[key]) && perBurn[key].length >= 2;
     const low = hasOverride ? perBurn[key][0] : planWin[0];
     const high = hasOverride ? perBurn[key][1] : planWin[1];
+    const col = getPerBurnColor(idx);
     return `
       <div style="display:grid; grid-template-columns: 62px 1fr 14px 1fr; align-items:center; gap:5px; padding:3px 0;" data-search="逐次点火经度 MV${idx} per_burn_windows_degE">
-        <label style="display:flex; align-items:center; gap:5px; font-size:11px; cursor:pointer; color:${hasOverride ? "#38bdf8" : "#94a3b8"};" title="勾选以独立覆盖 MV${idx} 经度范围">
-          <input type="checkbox" data-pbl-enable="${idx}" ${hasOverride ? "checked" : ""} style="accent-color:#38bdf8; margin:0;" />
+        <label style="display:flex; align-items:center; gap:5px; font-size:11px; cursor:pointer; color:${hasOverride ? col.text : "#94a3b8"};" title="勾选以独立覆盖 MV${idx} 经度范围">
+          <input type="checkbox" data-pbl-enable="${idx}" ${hasOverride ? "checked" : ""} style="accent-color:${col.border}; margin:0;" />
           <span class="mono" style="font-weight:600;">MV${idx}</span>
         </label>
-        <input type="number" step="1" data-pbl-val="${idx}:0" value="${low}" style="padding:3px 6px; font-size:11px; ${hasOverride ? "border-color:rgba(56,189,248,0.5);" : "opacity:0.6;"}" title="MV${idx} 经度下限 (°E)" />
+        <input type="number" step="1" data-pbl-val="${idx}:0" value="${low}" style="padding:3px 6px; font-size:11px; ${hasOverride ? `border-color:${col.border};` : "opacity:0.6;"}" title="MV${idx} 经度下限 (°E)" />
         <span style="text-align:center; color:#64748b; font-size:11px;">~</span>
-        <input type="number" step="1" data-pbl-val="${idx}:1" value="${high}" style="padding:3px 6px; font-size:11px; ${hasOverride ? "border-color:rgba(56,189,248,0.5);" : "opacity:0.6;"}" title="MV${idx} 经度上限 (°E)" />
+        <input type="number" step="1" data-pbl-val="${idx}:1" value="${high}" style="padding:3px 6px; font-size:11px; ${hasOverride ? `border-color:${col.border};` : "opacity:0.6;"}" title="MV${idx} 经度上限 (°E)" />
       </div>
     `;
   }).join("");
@@ -703,6 +812,33 @@ export function renderConfigPage(container, state, options = {}) {
       onChange();
     });
   }
+
+  container.querySelectorAll("[data-bj-path]").forEach((el) => {
+    el.addEventListener("change", () => {
+      const path = el.dataset.bjPath;
+      const trimmed = el.value.trim();
+      if (!trimmed) {
+        setByPath(cfg, path, "");
+        el.style.borderColor = "";
+        el.title = "默认按北京时间 (UTC+8) 解析，可省略时区";
+        onChange();
+        return;
+      }
+      const utcIso = beijingTextToUtcIso(trimmed);
+      if (!utcIso) {
+        el.style.borderColor = "#f43f5e";
+        el.title = "时间格式无效，请输入如 2026-05-14 21:09:19 (默认北京时间 UTC+8)";
+        return;
+      }
+      setByPath(cfg, path, utcIso);
+      el.value = utcIsoToBeijingText(utcIso);
+      el.style.borderColor = "";
+      el.title = `对应 UTC: ${utcIso}`;
+      const unitEl = el.closest(".field")?.querySelector(".field-unit");
+      if (unitEl) unitEl.title = `对应 UTC: ${utcIso}`;
+      onChange();
+    });
+  });
 
   container.querySelectorAll("[data-path]").forEach((el) => {
     el.addEventListener("change", () => {
