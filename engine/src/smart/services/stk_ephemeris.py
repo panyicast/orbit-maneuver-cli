@@ -52,7 +52,7 @@ def load_orbit_history_rows(path: str | Path) -> list[dict[str, float | str]]:
         raise FileNotFoundError(f"Maneuver orbit history not found: {file_path}")
 
     rows: list[dict[str, float | str]] = []
-    with file_path.open("r", encoding="utf-8", newline="") as handle:
+    with file_path.open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         for raw in reader:
             row: dict[str, float | str] = {}
@@ -212,22 +212,9 @@ def _fixed_ephemeris_points(
     scenario_epoch: datetime,
     spice_manager: SpiceKernelManager | None,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    if _rows_have_complete_subsatellite_points(rows):
-        positions = np.asarray(
-            [
-                _ecef_from_geodetic(
-                    float(row["subsatellite_longitude_deg"]),
-                    float(row["subsatellite_latitude_deg"]),
-                    float(row["subsatellite_altitude_m"]),
-                )
-                for row in rows
-            ],
-            dtype=np.float64,
-        )
-        times = np.asarray([float(row["elapsed_time_s"]) for row in rows], dtype=np.float64)
-        velocities = _finite_difference_velocities(times, positions)
-        return [(positions[index], velocities[index]) for index in range(len(rows))]
-
+    # Always transform exact J2000 inertial (r, v) states into Earth-fixed (ITRF93 / IAU_EARTH / GMST).
+    # Reconstructing ECEF from spherical subsatellite (lon, lat, alt) via ellipsoidal geodetic formulas
+    # and finite-difference velocities introduces kilometer-scale position distortion and velocity error.
     points: list[tuple[np.ndarray, np.ndarray]] = []
     for row in rows:
         sample_epoch_utc = format_utc(

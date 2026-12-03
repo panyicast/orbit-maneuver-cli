@@ -181,18 +181,51 @@ def _create_run_dir(prefix: str) -> Path:
     return out_dir
 
 
-def _is_safe_artifact_path(target: Path) -> bool:
+_ALLOWED_WEB_COMMANDS = frozenset(
+    {
+        "health",
+        "defaults",
+        "maneuver_q_sequences",
+        "maneuver_plan",
+        "maneuver_optimize",
+        "maneuver_hpop_verify",
+        "maneuver_hpop_refine",
+        "maneuver_replan",
+        "maneuver_monte_carlo",
+        "maneuver_export_xlsx",
+        "export_ephemeris",
+    }
+)
+
+
+def _is_path_within(target: Path, root: Path) -> bool:
+    """Return True iff ``target`` resolves to ``root`` or a descendant of ``root`` (Python 3.8+ safe)."""
     try:
-        resolved = target.expanduser().resolve()
-        runs_root = RUNS_DIR.resolve()
-        root_resolved = ROOT_DIR.resolve()
-        # Allow downloads from webui/runs or presets inside the project root
-        return (
-            str(resolved).lower().startswith(str(runs_root).lower())
-            or str(resolved).lower().startswith(str((root_resolved / "presets").resolve()).lower())
-        )
-    except Exception:
+        norm_target = os.path.normcase(str(target.expanduser().resolve()))
+        norm_root = os.path.normcase(str(root.expanduser().resolve()))
+        return os.path.commonpath([norm_target, norm_root]) == norm_root
+    except (OSError, ValueError):
         return False
+
+
+def _is_safe_artifact_path(target: Path) -> bool:
+    # Allow read/download access only inside webui/runs or presets under the project root.
+    presets_root = ROOT_DIR / "presets"
+    return _is_path_within(target, RUNS_DIR) or _is_path_within(target, presets_root)
+
+
+def _is_safe_output_path(target: Path) -> bool:
+    # Allow write access strictly inside webui/runs.
+    return _is_path_within(target, RUNS_DIR)
+
+
+def _sanitize_filename_token(value: Any, default: str) -> str:
+    raw = str(value or "").strip()
+    cleaned = "".join(ch if (ch.isalnum() or ch in ("_", "-", ".")) else "_" for ch in raw)
+    cleaned = cleaned.strip(".")
+    if not cleaned or ".." in cleaned:
+        return default
+    return cleaned[:64]
 
 
 def _read_orbit_history_compact(csv_path: Path, max_points: int = 1200) -> dict[str, Any]:
@@ -317,7 +350,14 @@ def _list_recent_runs(limit: int = 30) -> list[dict[str, Any]]:
 
 
 def _prepare_command_payload(command: str, payload: dict[str, Any]) -> dict[str, Any]:
+    if command not in _ALLOWED_WEB_COMMANDS:
+        raise ValueError(f"不允许通过 WebUI 调用命令: {command!r}")
+
     out = dict(payload)
+
+    if "satellite_name" in out and out["satellite_name"] not in (None, ""):
+        out["satellite_name"] = _sanitize_filename_token(out["satellite_name"], "SMART_Sat")
+
     if command in (
         "maneuver_optimize",
         "maneuver_hpop_verify",
@@ -328,15 +368,36 @@ def _prepare_command_payload(command: str, payload: dict[str, Any]) -> dict[str,
     ):
         if not out.get("output_dir"):
             out["output_dir"] = str(_create_run_dir(command))
+        else:
+            out_dir = Path(str(out["output_dir"])).expanduser().resolve()
+            if not _is_safe_output_path(out_dir):
+                raise PermissionError("拒绝写入工作区 webui/runs 之外的 output_dir 路径")
+            out["output_dir"] = str(out_dir)
+
         if command in ("maneuver_hpop_verify", "maneuver_hpop_refine", "maneuver_replan"):
             out.setdefault("export_artifacts", True)
         if command == "maneuver_monte_carlo":
             out.setdefault("export_csv", True)
+            if out.get("continuous_result_json") not in (None, ""):
+                mc_in = Path(str(out["continuous_result_json"])).expanduser().resolve()
+                if not _is_safe_artifact_path(mc_in):
+                    raise PermissionError("拒绝读取工作区之外的 continuous_result_json 路径")
+                out["continuous_result_json"] = str(mc_in)
     elif command == "export_ephemeris":
+        if out.get("orbit_history_csv") not in (None, ""):
+            csv_in = Path(str(out["orbit_history_csv"])).expanduser().resolve()
+            if not _is_safe_artifact_path(csv_in):
+                raise PermissionError("拒绝读取工作区之外的 orbit_history_csv 路径")
+            out["orbit_history_csv"] = str(csv_in)
         if not out.get("output_path"):
             run_dir = _create_run_dir("ephemeris")
-            coord = str(out.get("coordinate_system") or "Fixed")
+            coord = _sanitize_filename_token(out.get("coordinate_system") or "Fixed", "Fixed")
             out["output_path"] = str(run_dir / f"SMART_Sat_{coord}_orbit.e")
+        else:
+            out_path = Path(str(out["output_path"])).expanduser().resolve()
+            if not _is_safe_output_path(out_path):
+                raise PermissionError("拒绝写入工作区 webui/runs 之外的 output_path 路径")
+            out["output_path"] = str(out_path)
     return out
 
 
@@ -423,7 +484,7 @@ class OrbitWebHandler(BaseHTTPRequestHandler):
             # Static files
             rel = "index.html" if path in ("/", "") else path.lstrip("/")
             static_file = (STATIC_DIR / rel).resolve()
-            if not str(static_file).lower().startswith(str(STATIC_DIR.resolve()).lower()) or not static_file.is_file():
+            if not _is_path_within(static_file, STATIC_DIR) or not static_file.is_file():
                 static_file = STATIC_DIR / "index.html"
             content = static_file.read_bytes()
             ctype = mimetypes.guess_type(static_file.name)[0] or "application/octet-stream"
@@ -459,6 +520,9 @@ class OrbitWebHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "error": "Missing command"}, status=400)
                 return
             prepared = _prepare_command_payload(command, payload)
+        except PermissionError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=403)
+            return
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=400)
             return
